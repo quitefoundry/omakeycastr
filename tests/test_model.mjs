@@ -190,13 +190,15 @@ assert kr.classify_key(evdev, xkb, st, bst, 143, []) is None
   assert.equal(Model.pushEvent([], { type: "key", key: "Shift", mods: [], special: true, soloMod: true }, svelteCmd, 1000, 1).changed, false);
 
   const svelteDefault = Model.normalizeConfig({ visualizer: "svelte" });
-  assert.equal(svelteDefault.svelteDisplayAll, true);
+  assert.equal(svelteDefault.svelteDisplayAll, false);
 
   const minCfg = Model.normalizeConfig({ visualizer: "minimal", minimalBezelSize: 60, minimalFontSize: 90, minimalDisplayAll: false });
   assert.equal(minCfg.minimalFontSize <= Math.floor(0.85 * 60), true);
   const minDefaults = Model.normalizeConfig({ visualizer: "minimal" });
   assert.equal(minDefaults.minimalBezelSize, 80);
   assert.equal(minDefaults.minimalFontSize, 58);
+  assert.equal(minDefaults.minimalDisplayAll, false);
+  assert.equal(minDefaults.displayMode, "command");
   assert.equal(Model.pushEvent([], { type: "key", key: "a", mods: [], special: false, printable: true }, minCfg, 1000, 1).changed, false);
   const minSpec = Model.pushEvent([], { type: "key", key: "Space", mods: ["super"], special: true }, minCfg, 1000, 1);
   assert.equal(minSpec.pills[0].text, "󱁐");

@@ -20,14 +20,16 @@ omarchy plugin validate ~/.config/omarchy/plugins/io.github.quitefoundry.omakeyc
 omarchy-shell shell rescanPlugins
 ```
 
-### 2. Grant one-time `input` group permission
-Wayland compositors isolate global keyboard/mouse monitoring for security. Reading `/dev/input/event*` unprivileged requires standard Linux `input` group membership:
+### 2. Session-scoped capture authorization (no permanent group membership)
+Wayland isolates global keyboard/mouse monitoring for security. Rather than granting every process under your account persistent access to `/dev/input/event*` via the `input` group, OmaKeyCastr uses a minimal session-scoped read-only helper (`keycastr-evdev-helper.py`) started via Polkit (`pkexec`) **only when you explicitly turn casting on**:
 
-```bash
-sudo usermod -aG input "$USER"
-```
+- Runs in isolated Python mode (`python3 -I -B`) with standard-library modules only — no network, no subprocesses, no disk writes, and no environment reads.
+- Opens only keyboard, mouse, touchpad, and touchscreen character devices strictly read-only (`O_RDONLY | O_NONBLOCK | O_CLOEXEC`).
+- Closes every `/dev/input/event*` file descriptor immediately whenever capture is paused (session lock, unknown focus, sensitive window, or terminal `ECHO=0` prompt) so no events are read or buffered while paused.
+- Terminates immediately when casting is turned off, the session locks, or `omarchy-shell` exits.
+- If your session already has read access to `/dev/input/event*`, the unprivileged reader uses it directly without prompting `pkexec` (and applies the same close-fds behavior while paused).
 
-> **Important:** Log out and back in (or reboot) once so your active `omarchy-shell` session inherits the `input` group. If permission has not taken effect yet, opening the OmaKeyCastr bar popup automatically detects whether you need `usermod` or a re-login and gives a **Copy command** + **Recheck** button.
+> **Note:** Opening the popup or running `--check` never invokes `pkexec`. Authorization is only requested when you explicitly start casting.
 
 ### 3. Add OmaKeyCastr to your bar
 Place the `󰘳` toggle widget in your bar (supports horizontal top/bottom and vertical left/right bars):
@@ -60,8 +62,8 @@ Supported IPC actions:
 
 ### 1. Three Visualizers
 - **Default:** Vertically stacking rising translucent bezels (`BottomToTop` / `TopToBottom` depending on corner), with typing word buffering via configurable **Line Break Delay**, **Linger Time**, smooth linear **Fade Duration**, **Max Visible Rows**, and repeat badges (`⌫ ×4`).
-- **Svelte:** Single compact bezel with large bold keystroke display (10-character sliding tail for typed letters/numbers when **Display all keystrokes** is ON, or shortcuts only when toggled OFF) and a live-lit 4-quarter **`⇧ | ⌃ | ⌥ | ⌘`** modifier footer.
-- **Minimal:** Large floating single-keycap HUD (defaults to `80 px` bezel / `58 px` font; configurable `48–160 px` bezel, `20–136 px` font, custom border radius, and `Left`/`Right` anchor) showing 1 active keycap/mouse glyph + held modifier keycaps at a time, plus per-category toggles (**Modifiers**, **Special & Nav**, **All Keys**).
+- **Svelte:** Single compact bezel with large bold keystroke display (defaults to **shortcuts only**; opt in via **Display all keystrokes** for a 10-character sliding tail of typed letters/numbers) and a live-lit 4-quarter **`⇧ | ⌃ | ⌥ | ⌘`** modifier footer.
+- **Minimal:** Large floating single-keycap HUD (defaults to `80 px` bezel / `58 px` font; configurable `48–160 px` bezel, `20–136 px` font, custom border radius, and `Left`/`Right` anchor) showing 1 active keycap/mouse glyph + held modifier keycaps at a time (defaults to **Modifiers** and **Special & Nav** only; opt in via **All Keys** for regular typing).
 
 ### 2. Mouse, Touchpad & Touchscreen Events
 Four modes under **Display Mouse Events**:
@@ -73,9 +75,9 @@ Four modes under **Display Mouse Events**:
 Captures physical mouse buttons (`left`, `right`, `middle`, `back`, `forward`), clickpads, 1/2/3-finger touchpad tap-to-click (`left`, `right`, `middle`), and touchscreen taps (`touch`).
 
 ### 3. Display Modes, Color Rule & Labels
-- **Command Only:** Modifier shortcuts (`Super`/`Ctrl`/`Alt` chords), `Esc`, `F1–F24`, `PrtSc`, and laptop media/hotkey actions.
+- **Command Only (default for all visualizers):** Modifier shortcuts (`Super`/`Ctrl`/`Alt` chords), `Esc`, `F1–F24`, `PrtSc`, and laptop media/hotkey actions.
 - **Modified:** Any modifier combo (including solo modifier taps `Ctrl`, `Alt`, `Shift`, `Super` in Default mode) plus special/navigation keys.
-- **All Keys:** Full typing stream + commands, with **Apply Modifiers** toggle (`A` vs `⇧a` when holding Shift).
+- **All Keys (opt-in):** Full typing stream + commands, with **Apply Modifiers** toggle (`A` vs `⇧a` when holding Shift).
 - **Modifier Labels:** Switch between modifier symbols (**`⌃ ⌥ ⇧ ⌘`**) and text labels (**`Alt + Ctrl + Super`**).
 - **Theme + Auto Coloring Rule:** Single keys render in the primary foreground color while multi-key modifier chords highlight cleanly in the active Omarchy theme accent (or choose **Bezel Color**: `Theme`, `Dark`, `Black`, `Cyan`, `Accent` + **Text Color**: `Auto`, `White`, `Accent`, `Dark`).
 - **5 Screen Placements:** `Bottom Left`, `Bottom Center`, `Bottom Right`, `Top Left`, `Top Right` (bar-clearance aware).
@@ -94,17 +96,15 @@ Captures physical mouse buttons (`left`, `right`, `middle`, `back`, `forward`), 
 
 ## Keystroke Security, Privacy & Omarchy Compliance
 
-1. **Read-Only, Unprivileged Capture:** `keycastr-reader.py` opens `/dev/input/event*` with `os.O_RDONLY | os.O_NONBLOCK` as your regular user inside the Linux `input` group — no `root` helper, no setuid binary, no `sudoers` rules, no `/tmp` PID files, and no remote pipe-to-shell scripts.
-2. **Ephemeral In-Memory Processing (Zero Keylogging):** Keystrokes and click events remain solely in volatile QML memory during their display lifetime (`lingerMs + fadeMs`) and are cleared immediately on expiration, toggle-off, lock, or sensitive-window focus. Only UI preferences (`~/.local/state/omarchy/omakeycastr.json`) touch disk; zero network sockets or HTTP endpoints exist.
-3. **Privacy Auto-Pause, Terminal `sudo` Guard & Browser Guard:**
-   - **Window & Terminal Auth Auto-Pause (`autoPauseSensitive` — ON by default):** Automatically pauses casting and clears visible bezels whenever:
-     - `bar.sessionLocked` is active,
-     - a dedicated auth/password manager window (`polkit`, `pinentry`, `1password`, `bitwarden`, `keepass`, `gnome-keyring`, `kwallet`, `ssh-askpass`, etc.) is focused,
-     - a browser **Incognito / Private Browsing** window or labeled login page (`Sign in`, `Log in`, `Login`, `Password`, `2FA`, `Passkey`, `OTP`, `Create account`) is open, **or**
-     - a focused terminal (`foot`, `kitty`, `alacritty`, `ghostty`, `wezterm`, `tmux`, IDE terminal, etc.) has a foreground `sudo`, `su`, `doas`, `passwd`, `pkexec`, `ssh`, `ssh-add`, `gpg`, `cryptsetup`, or `kinit` password/passphrase prompt active with TTY `ECHO` disabled — so `sudo` passwords are hidden from the very first character and capture automatically resumes once authentication completes.
-   - **Shortcuts Only in Browsers (`browserCommandOnly` — ON by default in `General` tab):** Keeps web browsers (`Google Chrome`, `Chromium`, `Chrome`/`Chromium` PWAs, `Brave`, `Firefox`, `LibreWolf`, `Zen`, `Vivaldi`, `Edge`, `Opera`, etc.) in `Command Only` mode even when `All Keys` is active, so typed emails, usernames, passwords, URLs, search queries, and DMs on **any website regardless of page title** never show on screen, while shortcuts (`⌘T`, `⌃L`, `Esc`) and pointer clicks still work cleanly (toggle OFF in **General** anytime if you want typed letters shown in browsers).
-   - **Note on remote `sudo` inside `ssh`:** Local `ssh` login passphrases auto-pause via `ECHO=0, ICANON=1`; once connected to a remote host, remote `sudo` runs on the remote PTY, so press your toggle hotkey (`omarchy-shell io.github.quitefoundry.omakeycastr toggle` or right-click `󰘳`) before typing remote `sudo` passwords.
-4. **Safe Text Rendering & Zero Idle Cost:** Every UI label uses `textFormat: Text.PlainText` paired with `Model.sanitizeText` control-char stripping. When casting is OFF and bezels have cleared, the `Loader` unloads `CastOverlay`, `keycastr-reader.py` exits cleanly, and no background timers run.
+1. **Session-Scoped, Read-Only Capture:** When unprivileged read access to `/dev/input/event*` is unavailable, `keycastr-evdev-helper.py` runs via Polkit (`pkexec /usr/bin/python3 -I -B`) only while the user explicitly enables casting — no persistent `input` group change, no `sudoers` rules, no `/tmp` PID files, and no remote pipe-to-shell scripts. All device handles are opened read-only (`O_RDONLY | O_NONBLOCK | O_CLOEXEC`), closed immediately on pause, and released on stop, lock, or shell exit.
+2. **Ephemeral In-Memory Processing (Zero Keylogging):** Keystrokes and click events remain solely in volatile QML memory during their display lifetime (`lingerMs + fadeMs`) and are cleared immediately on expiration, toggle-off, lock, unknown focus, or pause. Only UI preferences (`~/.local/state/omarchy/omakeycastr.json`) touch disk; zero network sockets or HTTP endpoints exist.
+3. **Shortcuts-Only Default, Fail-Closed Pause & Best-Effort Guards:**
+   - **Shortcuts only by default:** All three visualizers (`Default`, `Svelte`, `Minimal`) default to showing shortcuts/modifiers/special keys only (`displayMode: "command"`, `svelteDisplayAll: false`, `minimalDisplayAll: false`). Full typing display is strictly opt-in.
+   - **Fail-closed session & focus checks:** Capture stops/pauses and clears visible bezels whenever `bar.sessionLocked` is `true` **or unavailable** (not a known boolean), or whenever the active window (`ToplevelManager.activeToplevel` / `appId`) cannot be verified.
+   - **Best-effort sensitive-input detection (`autoPauseSensitive` — ON by default):** On a **best-effort** basis, OmaKeyCastr pauses casting and closes input device handles while focusing known auth/password manager windows (`polkit`, `pinentry`, `1password`, `bitwarden`, `keepass`, `gnome-keyring`, `kwallet`, `ssh-askpass`, etc.), browser Incognito/Private or labeled login titles, or local terminal foreground prompts with TTY `ECHO` disabled (e.g., `sudo`, `su`, `doas`, `passwd`, `pkexec`, `ssh`, `ssh-add`, `gpg`, `cryptsetup`, `kinit`).
+   - **Best-effort browser guard (`browserCommandOnly` — ON by default in `General` tab):** Keeps recognized web browsers (`Google Chrome`, `Chromium`, `Chrome`/`Chromium` PWAs, `Brave`, `Firefox`, `LibreWolf`, `Zen`, `Vivaldi`, `Edge`, `Opera`, etc.) in `Command Only` mode even if you opt in to `All Keys`.
+   - **Important limitation:** Title matching, browser detection, and local PTY `ECHO=0` checks are **best effort** and cannot reliably detect every custom password field, embedded WebView, non-standard browser, or remote command inside `ssh`. **Always pause casting manually** (right-click `󰘳` or press your toggle hotkey) before entering sensitive credentials or secrets.
+4. **Safe Text Rendering & Zero Idle Cost:** Every UI label uses `textFormat: Text.PlainText` paired with `Model.sanitizeText` control-char stripping. When casting is OFF and bezels have cleared, the `Loader` unloads `CastOverlay`, the reader/helper exit cleanly, and no background timers run.
 5. **Omarchy 4.5 / 4.6+ Facade Isolation:** Uses `PluginBarApi` (`qs.Ui.BarWidget`, `BarIconButton`, `PopupCard`, `qs.Commons as Commons`, `Style.*`, `Commons.Color.*`) inside `omarchy-shell` with no second Quickshell instance, no host-shell internal tampering, no other plugins' services, and no authentication service dependencies.
 
 ---
@@ -113,6 +113,7 @@ Captures physical mouse buttons (`left`, `right`, `middle`, `back`, `forward`), 
 
 Uses packages already standard on Omarchy:
 - `python3` (standard library only; no external `pip` packages)
+- `polkit` (`pkexec`) for session-scoped read-only capture authorization when starting without direct `/dev/input/event*` access
 - `libevdev` (`libevdev.so.2`) and `libxkbcommon` (`libxkbcommon.so.0`)
 - `hyprctl` + Hyprland UNIX socket (active XKB config and cursor position for click ripples)
 - `wl-copy` (`wl-clipboard`, optional for popup copy buttons)

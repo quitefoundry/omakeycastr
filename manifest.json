@@ -23,10 +23,10 @@
       "mouseMode": "pointer",
       "displayMode": "command",
       "applyModifiers": true,
-      "svelteDisplayAll": true,
+      "svelteDisplayAll": false,
       "minimalDisplayModifiers": true,
       "minimalDisplaySpecial": true,
-      "minimalDisplayAll": true,
+      "minimalDisplayAll": false,
       "minimalAnchorRight": false,
       "minimalBezelSize": 80,
       "minimalFontSize": 58,
@@ -76,8 +76,8 @@
         "key": "svelteDisplayAll",
         "type": "boolean",
         "label": "Svelte: Display all keystrokes",
-        "description": "Show all typing in Svelte visualizer (turn off for command chords only).",
-        "defaultValue": true
+        "description": "Show all typing in Svelte visualizer (off by default: shortcuts only).",
+        "defaultValue": false
       },
       {
         "key": "minimalDisplayModifiers",
@@ -97,8 +97,8 @@
         "key": "minimalDisplayAll",
         "type": "boolean",
         "label": "Minimal: All keys",
-        "description": "Show regular keystrokes in Minimal visualizer.",
-        "defaultValue": true
+        "description": "Show regular keystrokes in Minimal visualizer (off by default: shortcuts/modifiers/special only).",
+        "defaultValue": false
       },
       {
         "key": "minimalAnchorRight",
@@ -194,8 +194,8 @@
       {
         "key": "autoPauseSensitive",
         "type": "boolean",
-        "label": "Auto-pause on password windows",
-        "description": "Pause casting while locked or focusing password managers, polkit, pinentry, Incognito, or browser login pages.",
+        "label": "Best-effort privacy auto-pause",
+        "description": "Best-effort pause while locked, focus is unknown, or known auth/password managers, Incognito, login titles, or terminal ECHO=0 prompts are focused.",
         "defaultValue": true
       },
       {

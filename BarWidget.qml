@@ -20,12 +20,14 @@ BarWidget {
   property var activeMods: []
   property int nextPillId: 1
   property int nextRippleId: 1
-  property bool permissionDenied: false
-  property bool reloginRequired: false
+  property bool authRequired: false
+  property bool authCancelled: false
+  property bool userInitiatedCasting: false
+  property bool sessionAllowPkexec: false
+  property bool sessionStartPaused: false
   property string statusError: ""
   property int deviceCount: 0
   property string activeLayout: "us"
-  property bool copiedCommand: false
   property bool copiedIpc: false
   property int testCycleIndex: 0
   property string activeTab: "display"
@@ -34,10 +36,10 @@ BarWidget {
   property string mouseMode: Model.normalizeMouseMode(setting("mouseMode", "pointer"))
   property string displayMode: Model.normalizeDisplayMode(setting("displayMode", "command"))
   property bool applyModifiers: setting("applyModifiers", true) !== false
-  property bool svelteDisplayAll: setting("svelteDisplayAll", true) !== false
+  property bool svelteDisplayAll: setting("svelteDisplayAll", false) === true
   property bool minimalDisplayModifiers: setting("minimalDisplayModifiers", true) !== false
   property bool minimalDisplaySpecial: setting("minimalDisplaySpecial", true) !== false
-  property bool minimalDisplayAll: setting("minimalDisplayAll", true) !== false
+  property bool minimalDisplayAll: setting("minimalDisplayAll", false) === true
   property bool minimalAnchorRight: setting("minimalAnchorRight", false) === true
   property int minimalBezelSize: Math.round(Model.clamp(setting("minimalBezelSize", 80), 48, 160, 80))
   property int minimalFontSize: Math.round(Model.clamp(setting("minimalFontSize", 58), 20, Math.floor(0.85 * minimalBezelSize), 58))
@@ -66,24 +68,27 @@ BarWidget {
   readonly property var activeToplevel: ToplevelManager.activeToplevel
   readonly property string activeAppId: activeToplevel ? String(activeToplevel.appId || "") : ""
   readonly property string activeTitle: activeToplevel ? String(activeToplevel.title || "") : ""
-  readonly property bool sessionLocked: !!(root.bar && root.bar.sessionLocked)
+  readonly property bool sessionStateKnown: !!root.bar && typeof root.bar.sessionLocked === "boolean"
+  readonly property bool sessionLocked: !sessionStateKnown || root.bar.sessionLocked === true
+  readonly property bool focusKnown: !!activeToplevel && activeAppId.trim().length > 0
   readonly property bool sensitiveFocused: root.autoPauseSensitive && (Model.isSensitiveWindow(activeAppId, activeTitle) || root.terminalAuthPaused)
   readonly property bool browserFocused: Model.isBrowserWindow(activeAppId)
   readonly property bool browserPrivacyActive: root.browserCommandOnly && root.browserFocused
-  readonly property bool effectivePaused: root.sessionLocked || root.sensitiveFocused
+  readonly property bool effectivePaused: root.sessionLocked || !root.focusKnown || root.sensitiveFocused
 
   readonly property string readerPath: decodeURIComponent(
     String(Qt.resolvedUrl("keycastr-reader.py")).replace(/^file:\/\//, ""))
   readonly property string stateDirPath: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/omarchy"
   readonly property string stateFilePath: stateDirPath + "/omakeycastr.json"
-  readonly property string groupCommand: "sudo usermod -aG input $USER"
   readonly property string ipcToggleCommand: "omarchy-shell io.github.quitefoundry.omakeycastr toggle"
-  readonly property bool wantReader: root.primarySettled && root.casting && !root.sessionLocked && !root.permissionDenied
+  readonly property bool wantReader: root.primarySettled && root.casting && !root.sessionLocked && !root.authCancelled
   readonly property bool shouldRunReader: wantReader && !root.readerCommandRestarting && !root.readerRetryCooldown
   readonly property bool readerWantMouse: root.mouseMode !== "none"
   readonly property bool readerWantCursor: root.mouseMode === "pointer" || root.mouseMode === "both"
   readonly property var readerCommand: {
-    const cmd = ["python3", root.readerPath]
+    const cmd = ["python3", root.readerPath, "--control-stdin"]
+    if (root.sessionAllowPkexec) cmd.push("--allow-pkexec")
+    if (root.sessionStartPaused) cmd.push("--start-paused")
     if (!readerWantMouse) cmd.push("--no-mouse")
     else if (!readerWantCursor) cmd.push("--no-cursor")
     return cmd
@@ -225,13 +230,21 @@ BarWidget {
     if (root.minimalFontSize > maxFont) root.minimalFontSize = maxFont
   }
 
+  function sendReaderControl(cmd) {
+    if (!readerProc.running) return
+    try {
+      readerProc.write(String(cmd) + "\n")
+    } catch (e) {}
+  }
+
   function setCasting(enabled) {
     const want = enabled === true
     if (want) {
-      root.permissionDenied = false
-      root.reloginRequired = false
+      root.authCancelled = false
+      root.userInitiatedCasting = true
       root.statusError = ""
     } else {
+      root.userInitiatedCasting = false
       root.terminalAuthPaused = false
       clearPills()
       root.activeMods = []
@@ -294,12 +307,8 @@ BarWidget {
   function recheckPermissions() {
     if (checkProc.running) return
     root.statusError = ""
+    root.authCancelled = false
     checkProc.running = true
-  }
-
-  function copyGroupCommand() {
-    if (copyProc.running) return
-    copyProc.running = true
   }
 
   function copyIpcCommand() {
@@ -382,16 +391,23 @@ BarWidget {
     if (obj.type === "status") {
       if (obj.ok === true) {
         root.readerRestartAttempts = 0
-        root.permissionDenied = false
-        root.reloginRequired = false
+        root.authRequired = false
+        root.authCancelled = false
         root.statusError = ""
         root.deviceCount = Number(obj.devices || 0)
         root.activeLayout = Model.sanitizeText(obj.layout || "us", 24)
-      } else {
-        root.reloginRequired = obj.reason === "relogin_required"
-        root.permissionDenied = obj.reason === "permission_denied" || root.reloginRequired
-        root.statusError = Model.sanitizeText(obj.detail || obj.reason || "Input reader error", 160)
+      } else if (obj.reason === "pkexec_required") {
+        root.authRequired = true
+        root.statusError = Model.sanitizeText(obj.detail || "", 160)
+      } else if (obj.reason === "auth_cancelled") {
+        root.authRequired = true
+        root.authCancelled = true
+        root.userInitiatedCasting = false
+        root.statusError = Model.sanitizeText(obj.detail || "Authorization cancelled.", 160)
         if (root.casting) root.casting = false
+      } else {
+        root.statusError = Model.sanitizeText(obj.detail || obj.reason || "Input reader error", 160)
+        if (root.casting && obj.reason !== "no_devices") root.casting = false
       }
       return
     }
@@ -422,9 +438,13 @@ BarWidget {
   }
 
   onEffectivePausedChanged: {
-    if (root.isPrimaryHost && effectivePaused) {
+    if (!root.isPrimaryHost) return
+    if (effectivePaused) {
       clearPills()
       if (root.activeMods.length > 0) root.activeMods = []
+      sendReaderControl("pause")
+    } else if (root.wantReader) {
+      sendReaderControl("resume")
     }
   }
 
@@ -433,7 +453,9 @@ BarWidget {
   }
 
   onSessionLockedChanged: {
-    if (!sessionLocked) {
+    if (sessionLocked) {
+      root.userInitiatedCasting = false
+    } else {
       root.readerRestartAttempts = 0
       root.readerRetryCooldown = false
       root.readerCommandRestarting = false
@@ -465,11 +487,15 @@ BarWidget {
 
   onWantReaderChanged: {
     if (wantReader) {
+      root.sessionAllowPkexec = root.userInitiatedCasting
+      root.sessionStartPaused = root.effectivePaused
       root.readerRestartAttempts = 0
       root.readerCommandRestarting = false
       root.readerRetryCooldown = false
       readerRestartTimer.stop()
     } else {
+      root.sessionAllowPkexec = false
+      root.sessionStartPaused = false
       root.readerCommandRestarting = false
       root.readerRetryCooldown = false
       root.terminalAuthPaused = false
@@ -479,6 +505,7 @@ BarWidget {
 
   onReaderCommandChanged: {
     if (root.wantReader && readerProc.running) {
+      root.sessionStartPaused = root.effectivePaused
       root.readerRestartAttempts = 0
       root.readerCommandRestarting = true
     }
@@ -511,14 +538,6 @@ BarWidget {
   }
 
   Timer {
-    id: copyResetTimer
-    interval: 1600
-    repeat: false
-    running: false
-    onTriggered: root.copiedCommand = false
-  }
-
-  Timer {
     id: copyIpcResetTimer
     interval: 1600
     repeat: false
@@ -546,6 +565,10 @@ BarWidget {
     id: readerProc
     running: root.shouldRunReader
     command: root.readerCommand
+    stdinEnabled: true
+    onStarted: {
+      if (root.effectivePaused) root.sendReaderControl("pause")
+    }
     stdout: SplitParser {
       onRead: function(line) { root.handleReaderLine(line) }
     }
@@ -574,18 +597,6 @@ BarWidget {
     command: ["python3", root.readerPath, "--check"]
     stdout: SplitParser {
       onRead: function(line) { root.handleReaderLine(line) }
-    }
-  }
-
-  Process {
-    id: copyProc
-    running: false
-    command: ["wl-copy", root.groupCommand]
-    onExited: function(exitCode) {
-      if (exitCode === 0) {
-        root.copiedCommand = true
-        copyResetTimer.restart()
-      }
     }
   }
 
@@ -670,14 +681,14 @@ BarWidget {
     bar: root.bar
     text: root.effectivePaused && root.casting ? "󰏦" : "󰘳"
     active: root.casting && !root.effectivePaused
-    dimmed: !root.casting || root.permissionDenied
-    tooltipText: root.reloginRequired
+    dimmed: !root.casting || root.authCancelled
+    tooltipText: root.authCancelled
       ? strings.t("bar.tooltip.relogin")
-      : (root.permissionDenied
+      : (root.authRequired && !root.casting
         ? strings.t("bar.tooltip.noperm")
         : (root.sessionLocked
           ? strings.t("bar.tooltip.locked")
-          : (root.sensitiveFocused && root.casting
+          : ((!root.focusKnown || root.sensitiveFocused) && root.casting
             ? strings.t("bar.tooltip.paused")
             : (root.browserPrivacyActive && root.casting
               ? strings.t("bar.tooltip.browser")
@@ -805,12 +816,14 @@ BarWidget {
               elide: Text.ElideRight
               text: root.sessionLocked
                 ? strings.t("popup.subtitle.locked")
-                : (root.sensitiveFocused && root.casting
-                  ? strings.t("popup.subtitle.paused")
-                  : (root.browserPrivacyActive && root.casting
-                    ? strings.t("popup.subtitle.browser")
-                    : (root.casting ? strings.t("popup.subtitle.on") : strings.t("popup.subtitle.off"))))
-              color: root.sensitiveFocused && root.casting ? root.panelUrgentColor : root.panelMutedColor
+                : (!root.focusKnown && root.casting
+                  ? strings.t("popup.subtitle.focusunknown")
+                  : (root.sensitiveFocused && root.casting
+                    ? strings.t("popup.subtitle.paused")
+                    : (root.browserPrivacyActive && root.casting
+                      ? strings.t("popup.subtitle.browser")
+                      : (root.casting ? strings.t("popup.subtitle.on") : strings.t("popup.subtitle.off")))))
+              color: (root.sensitiveFocused || !root.focusKnown) && root.casting ? root.panelUrgentColor : root.panelMutedColor
               font.family: root.panelFontFamily
               font.pixelSize: Commons.Style.font.caption
             }
@@ -826,15 +839,15 @@ BarWidget {
           }
         }
 
-        // Permission / Relogin guidance banner
+        // Session-scoped authorization info / cancelled notice
         BorderSurface {
           id: permBanner
-          visible: root.permissionDenied
+          visible: root.authCancelled || (root.authRequired && !root.casting)
           width: parent.width
           radius: Commons.Style.cornerRadius
           padding: Commons.Style.space(10)
-          color: Commons.Util.alpha(root.panelUrgentColor, 0.12)
-          borderSpec: Commons.Border.flat(Commons.Util.alpha(root.panelUrgentColor, 0.55), Math.max(1, Commons.Style.space(1)))
+          color: Commons.Util.alpha(root.authCancelled ? root.panelUrgentColor : root.panelAccentColor, 0.12)
+          borderSpec: Commons.Border.flat(Commons.Util.alpha(root.authCancelled ? root.panelUrgentColor : root.panelAccentColor, 0.55), Math.max(1, Commons.Style.space(1)))
           implicitHeight: permCol.implicitHeight + Commons.Style.space(20)
 
           Column {
@@ -847,8 +860,8 @@ BarWidget {
               textFormat: Text.PlainText
               width: parent.width
               wrapMode: Text.WordWrap
-              text: root.reloginRequired ? strings.t("popup.perm.relogin.title") : strings.t("popup.perm.title")
-              color: root.panelUrgentColor
+              text: root.authCancelled ? strings.t("popup.perm.cancelled.title") : strings.t("popup.perm.title")
+              color: root.authCancelled ? root.panelUrgentColor : root.panelAccentColor
               font.family: root.panelFontFamily
               font.pixelSize: Commons.Style.font.bodySmall
               font.bold: true
@@ -858,36 +871,14 @@ BarWidget {
               textFormat: Text.PlainText
               width: parent.width
               wrapMode: Text.WordWrap
-              text: root.reloginRequired ? strings.t("popup.perm.relogin.body") : strings.t("popup.perm.body")
+              text: root.authCancelled ? strings.t("popup.perm.cancelled.body") : strings.t("popup.perm.body")
               color: root.panelTextColor
               font.family: root.panelFontFamily
               font.pixelSize: Commons.Style.font.caption
             }
 
-            Text {
-              visible: !root.reloginRequired
-              textFormat: Text.PlainText
-              width: parent.width
-              wrapMode: Text.WrapAnywhere
-              text: root.groupCommand
-              color: root.panelAccentColor
-              font.family: root.panelFontFamily
-              font.pixelSize: Commons.Style.font.caption
-              font.bold: true
-            }
-
             Row {
               spacing: Commons.Style.space(8)
-              Button {
-                visible: !root.reloginRequired
-                text: root.copiedCommand ? strings.t("popup.perm.copied") : strings.t("popup.perm.copy")
-                bordered: true
-                foreground: root.panelTextColor
-                accent: root.panelAccentColor
-                fontFamily: root.panelFontFamily
-                fontSize: Commons.Style.font.caption
-                onClicked: root.copyGroupCommand()
-              }
               Button {
                 text: checkProc.running ? strings.t("popup.perm.rechecking") : strings.t("popup.perm.recheck")
                 bordered: true
@@ -1767,7 +1758,7 @@ BarWidget {
 
         Text {
           id: statusLine
-          visible: root.deviceCount > 0 && !root.permissionDenied
+          visible: root.deviceCount > 0 && !root.authCancelled
           textFormat: Text.PlainText
           width: parent.width
           elide: Text.ElideRight

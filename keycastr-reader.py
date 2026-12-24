@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """
-Unprivileged evdev + xkbcommon input reader for OmaKeyCastr (io.github.quitefoundry.omakeycastr).
+evdev + xkbcommon input reader for OmaKeyCastr (io.github.quitefoundry.omakeycastr).
 
-Reads /dev/input/event* keyboards and mice (requires standard Linux 'input' group
-membership), resolves key symbols via libxkbcommon using Hyprland's active layout,
-queries Hyprland's UNIX socket for pointer click coordinates, and emits single-line
-JSON events to stdout without persisting any input to disk.
+Reads keyboard and pointer events directly when read access exists, or through
+the minimal session-scoped keycastr-evdev-helper.py via pkexec when explicitly
+authorized by the user for a casting session. Resolves key symbols via
+libxkbcommon using Hyprland's active layout, queries Hyprland's UNIX socket for
+pointer click coordinates, and emits single-line JSON events to stdout without
+persisting any input to disk.
 """
 
 from __future__ import annotations
@@ -14,10 +16,8 @@ import ctypes
 import errno
 import fcntl
 import glob
-import grp
 import json
 import os
-import pwd
 import select
 import signal
 import socket
@@ -26,6 +26,10 @@ import subprocess
 import sys
 import termios
 import time
+
+FRAME_DEVICE = struct.Struct("<cHBBBii")
+FRAME_EVENT = struct.Struct(f"<cH{struct.calcsize('llHHI')}s")
+FRAME_DEV_ID = struct.Struct("<cH")
 
 # Linux input_event (64-bit): timeval (sec, usec), type, code, value
 INPUT_EVENT = struct.Struct("llHHI")
@@ -916,11 +920,61 @@ def prune_dead_fds(
     return dropped
 
 
+def close_direct_devices(devices: dict[str, dict], probed_paths: set[str]) -> None:
+    for path, info in list(devices.items()):
+        fd = info.get("fd")
+        if isinstance(fd, int) and fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        devices.pop(path, None)
+    probed_paths.clear()
+
+
+def stop_helper(helper_proc: subprocess.Popen | None) -> None:
+    if helper_proc is None:
+        return
+    try:
+        if helper_proc.stdin and not helper_proc.stdin.closed:
+            try:
+                os.write(helper_proc.stdin.fileno(), b"Q")
+            except OSError:
+                pass
+            try:
+                helper_proc.stdin.close()
+            except OSError:
+                pass
+    except Exception:
+        pass
+    try:
+        helper_proc.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        try:
+            helper_proc.terminate()
+            helper_proc.wait(timeout=0.5)
+        except Exception:
+            try:
+                helper_proc.kill()
+            except Exception:
+                pass
+    except Exception:
+        pass
+    try:
+        if helper_proc.stdout and not helper_proc.stdout.closed:
+            helper_proc.stdout.close()
+    except OSError:
+        pass
+
+
 def main() -> int:
     args = sys.argv[1:]
     check_only = "--check" in args
     enable_mouse = "--no-mouse" not in args
     enable_cursor = enable_mouse and ("--no-cursor" not in args)
+    allow_pkexec = "--allow-pkexec" in args
+    control_stdin = "--control-stdin" in args
+    host_paused = "--start-paused" in args
 
     try:
         evdev, xkb = load_libs()
@@ -934,42 +988,43 @@ def main() -> int:
         evdev, devices, probed_paths=probed_paths, include_mouse=enable_mouse
     )
 
-    if not devices:
-        reason = "permission_denied" if perm_denied > 0 else "no_devices"
-        if reason == "permission_denied":
-            try:
-                user_name = pwd.getpwuid(os.getuid()).pw_name
-                input_grp = grp.getgrnam("input")
-                in_group_config = (os.getgid() == input_grp.gr_gid) or (user_name in input_grp.gr_mem)
-                in_active_groups = input_grp.gr_gid in os.getgroups()
-                if in_group_config and not in_active_groups:
-                    reason = "relogin_required"
-            except Exception:
-                pass
+    use_helper = False
+    helper_proc: subprocess.Popen | None = None
+    helper_devices: dict[int, dict] = {}
+    helper_buf = bytearray()
 
-        if reason == "relogin_required":
-            detail = "Added to 'input' group, but this session was started before the change. Log out and back in (or reboot) to apply."
-        elif reason == "permission_denied":
-            detail = "Permission denied reading /dev/input/event*. Add your user to the input group: sudo usermod -aG input $USER"
-        else:
-            detail = "No keyboard or mouse input devices found under /dev/input/event*."
-        emit({"type": "status", "ok": False, "reason": reason, "detail": detail, "nodes": total_nodes})
+    if not devices and perm_denied > 0:
+        if check_only or not allow_pkexec:
+            emit({
+                "type": "status",
+                "ok": False,
+                "reason": "pkexec_required",
+                "detail": "Session-scoped authorization (pkexec) will be requested when you start casting.",
+                "nodes": total_nodes,
+            })
+            return 0 if check_only else 1
+        use_helper = True
+    elif not devices:
+        emit({
+            "type": "status",
+            "ok": False,
+            "reason": "no_devices",
+            "detail": "No keyboard or mouse input devices found under /dev/input/event*.",
+            "nodes": total_nodes,
+        })
         return 0 if check_only else 1
 
     ctx, keymap, xkb_state, base_xkb_state, layout = build_xkb_state(xkb)
-    emit({
-        "type": "status",
-        "ok": True,
-        "devices": len(devices),
-        "layout": layout,
-    })
 
     if check_only:
-        for info in devices.values():
-            try:
-                os.close(info["fd"])
-            except OSError:
-                pass
+        emit({
+            "type": "status",
+            "ok": True,
+            "devices": len(devices),
+            "layout": layout,
+            "mode": "direct",
+        })
+        close_direct_devices(devices, probed_paths)
         if base_xkb_state:
             xkb.xkb_state_unref(base_xkb_state)
         if xkb_state:
@@ -980,9 +1035,49 @@ def main() -> int:
             xkb.xkb_context_unref(ctx)
         return 0
 
+    if not use_helper:
+        if host_paused:
+            close_direct_devices(devices, probed_paths)
+        emit({
+            "type": "status",
+            "ok": True,
+            "devices": len(devices),
+            "layout": layout,
+            "mode": "direct",
+        })
+    else:
+        helper_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "keycastr-evdev-helper.py")
+        helper_cmd = ["pkexec", "/usr/bin/python3", "-I", "-B", helper_path]
+        if not enable_mouse:
+            helper_cmd.append("--no-mouse")
+        if host_paused:
+            helper_cmd.append("--start-paused")
+        try:
+            helper_proc = subprocess.Popen(
+                helper_cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                bufsize=0,
+            )
+            os.set_blocking(helper_proc.stdout.fileno(), False)
+        except OSError as exc:
+            emit({"type": "status", "ok": False, "reason": "auth_cancelled", "detail": str(exc)})
+            if base_xkb_state:
+                xkb.xkb_state_unref(base_xkb_state)
+            if xkb_state:
+                xkb.xkb_state_unref(xkb_state)
+            if keymap:
+                xkb.xkb_keymap_unref(keymap)
+            if ctx:
+                xkb.xkb_context_unref(ctx)
+            return 1
+
     sock_path = hyprland_socket_path()
     my_uid = os.getuid()
     running = True
+    helper_ready = not use_helper
     start_ppid = os.getppid()
     terminal_auth_paused = False
     last_auth_check_mono = -1.0
@@ -990,6 +1085,13 @@ def main() -> int:
     stop_rfd, stop_wfd = os.pipe()
     os.set_blocking(stop_rfd, False)
     os.set_blocking(stop_wfd, False)
+    ctrl_fd = sys.stdin.fileno() if control_stdin else -1
+    ctrl_buf = bytearray()
+    if ctrl_fd >= 0:
+        try:
+            os.set_blocking(ctrl_fd, False)
+        except OSError:
+            ctrl_fd = -1
 
     def stop_handler(_signum, _frame):
         nonlocal running
@@ -1009,6 +1111,8 @@ def main() -> int:
 
     def refresh_terminal_auth(now_mono: float | None = None, force: bool = False, is_repeat: bool = False) -> bool:
         nonlocal sock_path, terminal_auth_paused, last_auth_check_mono
+        if host_paused:
+            return True
         now = time.monotonic() if now_mono is None else now_mono
         if not force and not terminal_auth_paused and now > enter_grace_until and last_auth_check_mono >= 0.0:
             ttl = 0.25 if is_repeat else 0.16
@@ -1036,43 +1140,415 @@ def main() -> int:
     last_mods: list[str] = []
     last_hotkey_seen: dict[str, tuple[float, int]] = {}
 
+    def clear_input_state() -> None:
+        nonlocal last_mods
+        for mod_set in held_mods.values():
+            mod_set.clear()
+        solo_mods.clear()
+        for info in devices.values():
+            info["tap"] = None
+            info["tool_fingers"] = 1
+        for info in helper_devices.values():
+            info["tap"] = None
+            info["tool_fingers"] = 1
+        if last_mods:
+            last_mods = []
+            emit({"type": "mods", "mods": []})
+        reset_xkb_modifiers()
+
+    def set_host_paused(next_paused: bool) -> None:
+        nonlocal host_paused, last_probe
+        if next_paused == host_paused:
+            return
+        host_paused = next_paused
+        clear_input_state()
+        if host_paused:
+            if use_helper and helper_proc and helper_proc.stdin and not helper_proc.stdin.closed:
+                try:
+                    os.write(helper_proc.stdin.fileno(), b"P")
+                except OSError:
+                    pass
+            elif not use_helper:
+                close_direct_devices(devices, probed_paths)
+        else:
+            if use_helper and helper_proc and helper_proc.stdin and not helper_proc.stdin.closed:
+                try:
+                    os.write(helper_proc.stdin.fileno(), b"R")
+                except OSError:
+                    pass
+            elif not use_helper:
+                probed_paths.clear()
+                probe_devices(evdev, devices, probed_paths=probed_paths, include_mouse=enable_mouse)
+                last_probe = time.monotonic()
+
+    def process_event(info: dict, src_key: int, ev_type: int, code: int, value: int, now_mono: float) -> None:
+        nonlocal sock_path, last_auth_check_mono, last_mods, enter_grace_until
+        if host_paused:
+            return
+
+        if enable_mouse and (info.get("touchpad") or info.get("touchscreen")) and ev_type == EV_ABS:
+            tap = info.get("tap")
+            if tap is not None:
+                if (now_mono - tap["t0"]) > 0.28:
+                    info["tap"] = None
+                elif code in (ABS_X, ABS_MT_POSITION_X):
+                    if tap["sx"] is None:
+                        tap["sx"] = value
+                    tap["dx"] = max(tap["dx"], abs(value - tap["sx"]))
+                    if tap["dx"] / max(1, info["x_span"]) > 0.05:
+                        info["tap"] = None
+                elif code in (ABS_Y, ABS_MT_POSITION_Y):
+                    if tap["sy"] is None:
+                        tap["sy"] = value
+                    tap["dy"] = max(tap["dy"], abs(value - tap["sy"]))
+                    if tap["dy"] / max(1, info["y_span"]) > 0.05:
+                        info["tap"] = None
+            return
+
+        if ev_type != EV_KEY:
+            return
+
+        if enable_mouse and info.get("touchpad"):
+            if code == BTN_TOOL_DOUBLETAP:
+                info["tool_fingers"] = 2 if value == 1 else 1
+                if value == 1 and info.get("tap") is not None:
+                    info["tap"]["fingers"] = max(info["tap"]["fingers"], 2)
+                return
+            if code == BTN_TOOL_TRIPLETAP:
+                info["tool_fingers"] = 3 if value == 1 else 1
+                if value == 1 and info.get("tap") is not None:
+                    info["tap"]["fingers"] = max(info["tap"]["fingers"], 3)
+                return
+            if code == BTN_TOOL_FINGER:
+                if value == 1:
+                    info["tool_fingers"] = max(1, info.get("tool_fingers", 1))
+                elif value == 0:
+                    info["tool_fingers"] = 1
+                return
+            if code == BTN_TOUCH:
+                if value == 1:
+                    info["tap"] = {
+                        "t0": now_mono,
+                        "sx": None,
+                        "sy": None,
+                        "dx": 0,
+                        "dy": 0,
+                        "fingers": max(1, info.get("tool_fingers", 1)),
+                        "phys": False,
+                    }
+                elif value == 0 and info.get("tap") is not None:
+                    tap = info["tap"]
+                    info["tap"] = None
+                    dt = now_mono - tap["t0"]
+                    moved_x = tap["dx"] / max(1, info["x_span"])
+                    moved_y = tap["dy"] / max(1, info["y_span"])
+                    if not tap["phys"] and dt <= 0.28 and moved_x <= 0.05 and moved_y <= 0.05:
+                        btn = "left"
+                        if tap["fingers"] == 2:
+                            btn = "right"
+                        elif tap["fingers"] >= 3:
+                            btn = "middle"
+                        cx, cy = (None, None)
+                        if enable_cursor:
+                            if not sock_path:
+                                sock_path = hyprland_socket_path()
+                            cx, cy = query_cursor_pos(sock_path)
+                        solo_mods.clear()
+                        last_auth_check_mono = -1.0
+                        emit({
+                            "type": "mouse",
+                            "button": btn,
+                            "mods": ordered_mods(held_mods),
+                            "x": cx,
+                            "y": cy,
+                        })
+                return
+
+        if enable_mouse and info.get("touchscreen"):
+            if code == BTN_TOUCH:
+                if value == 1:
+                    info["tap"] = {
+                        "t0": now_mono,
+                        "sx": None,
+                        "sy": None,
+                        "dx": 0,
+                        "dy": 0,
+                    }
+                elif value == 0 and info.get("tap") is not None:
+                    tap = info["tap"]
+                    info["tap"] = None
+                    dt = now_mono - tap["t0"]
+                    moved_x = tap["dx"] / max(1, info["x_span"])
+                    moved_y = tap["dy"] / max(1, info["y_span"])
+                    if dt <= 0.28 and moved_x <= 0.05 and moved_y <= 0.05:
+                        cx, cy = (None, None)
+                        if enable_cursor:
+                            if not sock_path:
+                                sock_path = hyprland_socket_path()
+                            cx, cy = query_cursor_pos(sock_path)
+                        solo_mods.clear()
+                        last_auth_check_mono = -1.0
+                        emit({
+                            "type": "mouse",
+                            "button": "touch",
+                            "mods": ordered_mods(held_mods),
+                            "x": cx,
+                            "y": cy,
+                        })
+            return
+
+        if code in MOUSE_BUTTONS:
+            if enable_mouse and value == 1:
+                if info.get("touchpad") and info.get("tap") is not None:
+                    info["tap"]["phys"] = True
+                cx, cy = (None, None)
+                if enable_cursor:
+                    if not sock_path:
+                        sock_path = hyprland_socket_path()
+                    cx, cy = query_cursor_pos(sock_path)
+                solo_mods.clear()
+                last_auth_check_mono = -1.0
+                emit({
+                    "type": "mouse",
+                    "button": MOUSE_BUTTONS[code],
+                    "mods": ordered_mods(held_mods),
+                    "x": cx,
+                    "y": cy,
+                })
+            return
+
+        if code in MOD_KEY_CODES:
+            mod_name = MOD_KEY_CODES[code]
+            if value == 1:
+                solo_mods.clear()
+                if not any(held_mods.values()):
+                    solo_mods.add((src_key, code))
+                held_mods[mod_name].add((src_key, code))
+                xkb.xkb_state_update_key(xkb_state, code + 8, XKB_KEY_DOWN)
+            elif value == 0:
+                was_solo = (src_key, code) in solo_mods
+                solo_mods.discard((src_key, code))
+                held_mods[mod_name].discard((src_key, code))
+                xkb.xkb_state_update_key(xkb_state, code + 8, XKB_KEY_UP)
+                if was_solo and not any(held_mods.values()):
+                    if not refresh_terminal_auth(now_mono, force=(mod_name != "shift")):
+                        mod_label = MOD_DISPLAY_NAMES.get(mod_name, mod_name.title())
+                        emit({
+                            "type": "key",
+                            "code": code,
+                            "key": mod_label,
+                            "baseKey": mod_label,
+                            "text": "",
+                            "mods": [],
+                            "repeat": False,
+                            "special": True,
+                            "printable": False,
+                            "soloMod": True,
+                        })
+            next_mods = ordered_mods(held_mods)
+            if next_mods != last_mods:
+                last_mods = next_mods
+                if not refresh_terminal_auth(now_mono, force=(mod_name != "shift" and value == 1)):
+                    emit({"type": "mods", "mods": next_mods})
+            return
+
+        if value == 0:
+            xkb.xkb_state_update_key(xkb_state, code + 8, XKB_KEY_UP)
+            return
+
+        solo_mods.clear()
+        is_repeat = value == 2
+        if value == 1:
+            xkb.xkb_state_update_key(xkb_state, code + 8, XKB_KEY_DOWN)
+
+        active_mods = ordered_mods(held_mods)
+        has_cmd_mod = any(m != "shift" for m in active_mods)
+        is_enter_or_ctrl_line = (
+            code in (KEY_ENTER, KEY_KPENTER)
+            or ("ctrl" in active_mods and code in (KEY_J, KEY_M, KEY_C, KEY_D))
+        )
+        if is_enter_or_ctrl_line:
+            enter_grace_until = max(enter_grace_until, now_mono + 0.45)
+        if refresh_terminal_auth(now_mono, force=(has_cmd_mod or is_enter_or_ctrl_line), is_repeat=is_repeat):
+            return
+        parsed = classify_key(evdev, xkb, xkb_state, base_xkb_state, code, active_mods)
+        if parsed is not None:
+            # Laptops often echo hardware hotkeys on both HID/WMI and AT keyboard nodes.
+            if not is_repeat and not active_mods and code >= 102 and parsed["special"]:
+                prev_hot = last_hotkey_seen.get(parsed["key"])
+                if prev_hot and prev_hot[1] != src_key and (now_mono - prev_hot[0]) <= 0.04:
+                    return
+                last_hotkey_seen[parsed["key"]] = (now_mono, src_key)
+            emit({
+                "type": "key",
+                "code": code,
+                "key": parsed["key"],
+                "baseKey": parsed["baseKey"],
+                "text": parsed["text"],
+                "mods": active_mods,
+                "repeat": is_repeat,
+                "special": parsed["special"],
+                "printable": parsed["printable"],
+            })
+
+    def drain_helper_frames() -> bool:
+        nonlocal helper_ready, last_mods
+        while helper_buf:
+            tag = helper_buf[:1]
+            if tag == b"D":
+                if len(helper_buf) < FRAME_DEVICE.size:
+                    break
+                _t, dev_id, is_m, is_tp, is_ts, xs, ys = FRAME_DEVICE.unpack_from(helper_buf, 0)
+                del helper_buf[:FRAME_DEVICE.size]
+                helper_devices[dev_id] = {
+                    "mouse": bool(is_m),
+                    "touchpad": bool(is_tp),
+                    "touchscreen": bool(is_ts),
+                    "x_span": max(1, xs),
+                    "y_span": max(1, ys),
+                    "tap": None,
+                    "tool_fingers": 1,
+                }
+            elif tag == b"X":
+                if len(helper_buf) < FRAME_DEV_ID.size:
+                    break
+                _t, dev_id = FRAME_DEV_ID.unpack_from(helper_buf, 0)
+                del helper_buf[:FRAME_DEV_ID.size]
+                helper_devices.pop(dev_id, None)
+                for mod_set in held_mods.values():
+                    stale = {item for item in mod_set if item[0] == dev_id}
+                    mod_set -= stale
+                next_mods = ordered_mods(held_mods)
+                if next_mods != last_mods:
+                    last_mods = next_mods
+                    emit({"type": "mods", "mods": next_mods})
+                if not any(held_mods.values()):
+                    reset_xkb_modifiers()
+            elif tag == b"S":
+                if len(helper_buf) < FRAME_DEV_ID.size:
+                    break
+                _t, dev_count = FRAME_DEV_ID.unpack_from(helper_buf, 0)
+                del helper_buf[:FRAME_DEV_ID.size]
+                helper_ready = True
+                emit({
+                    "type": "status",
+                    "ok": True,
+                    "devices": int(dev_count),
+                    "layout": layout,
+                    "mode": "pkexec",
+                })
+            elif tag == b"E":
+                if len(helper_buf) < FRAME_EVENT.size:
+                    break
+                _t, dev_id, raw_ev = FRAME_EVENT.unpack_from(helper_buf, 0)
+                del helper_buf[:FRAME_EVENT.size]
+                info = helper_devices.get(dev_id)
+                if info is not None and not host_paused:
+                    _sec, _usec, ev_type, code, value = INPUT_EVENT.unpack(raw_ev)
+                    process_event(info, dev_id, ev_type, code, value, time.monotonic())
+            elif tag in (b"P", b"R"):
+                del helper_buf[:1]
+            else:
+                emit({"type": "status", "ok": False, "reason": "helper_error", "detail": "Unexpected helper stream framing."})
+                return False
+        return True
+
+    def drain_control_stdin() -> bool:
+        nonlocal running
+        while True:
+            try:
+                chunk = os.read(ctrl_fd, 256)
+            except BlockingIOError:
+                return True
+            except OSError:
+                return False
+            if not chunk:
+                return False
+            ctrl_buf.extend(chunk)
+            while b"\n" in ctrl_buf:
+                idx = ctrl_buf.index(b"\n")
+                cmd = bytes(ctrl_buf[:idx]).strip().decode("utf-8", errors="ignore").lower()
+                del ctrl_buf[:idx + 1]
+                if cmd == "pause":
+                    set_host_paused(True)
+                elif cmd == "resume":
+                    set_host_paused(False)
+                elif cmd in ("stop", "quit"):
+                    running = False
+                    return False
+
     last_probe = time.monotonic()
     last_boot_offset = boottime_offset()
+    exit_code = 0
 
     try:
         while running:
             if start_ppid > 1 and os.getppid() != start_ppid:
                 break
-            fd_map = {info["fd"]: info for info in devices.values()}
-            watch_fds = list(fd_map.keys())
-            if not watch_fds:
-                time.sleep(0.5)
-                devices, _, _ = probe_devices(
-                    evdev, devices, probed_paths=probed_paths, include_mouse=enable_mouse
-                )
-                continue
+            fd_map = {} if (use_helper or host_paused) else {info["fd"]: info for info in devices.values()}
+            watch_fds = [stop_rfd]
+            if ctrl_fd >= 0:
+                watch_fds.append(ctrl_fd)
+            if use_helper and helper_proc and helper_proc.stdout and not helper_proc.stdout.closed:
+                helper_out_fd = helper_proc.stdout.fileno()
+                watch_fds.append(helper_out_fd)
+            else:
+                helper_out_fd = -1
+                watch_fds.extend(fd_map.keys())
+
             try:
-                wait_s = 0.25 if terminal_auth_paused else 5.0
-                readable, _, _ = select.select(watch_fds + [stop_rfd], [], [], wait_s)
+                wait_s = 0.25 if (terminal_auth_paused and not host_paused) else 5.0
+                readable, _, _ = select.select(watch_fds, [], [], wait_s)
             except InterruptedError:
                 continue
             except (ValueError, OSError):
                 if not running:
                     break
-                if prune_dead_fds(devices, probed_paths, held_mods):
-                    next_mods = ordered_mods(held_mods)
-                    if next_mods != last_mods:
-                        last_mods = next_mods
-                        emit({"type": "mods", "mods": next_mods})
-                    reset_xkb_modifiers()
-                probed_paths.clear()
-                devices, _, _ = probe_devices(
-                    evdev, devices, probed_paths=probed_paths, include_mouse=enable_mouse
-                )
+                if not use_helper and not host_paused:
+                    if prune_dead_fds(devices, probed_paths, held_mods):
+                        next_mods = ordered_mods(held_mods)
+                        if next_mods != last_mods:
+                            last_mods = next_mods
+                            emit({"type": "mods", "mods": next_mods})
+                        reset_xkb_modifiers()
+                    probed_paths.clear()
+                    devices, _, _ = probe_devices(
+                        evdev, devices, probed_paths=probed_paths, include_mouse=enable_mouse
+                    )
                 continue
 
             if not running or stop_rfd in readable:
                 break
+
+            if ctrl_fd >= 0 and ctrl_fd in readable:
+                if not drain_control_stdin():
+                    break
+
+            if helper_out_fd >= 0 and helper_out_fd in readable:
+                while True:
+                    try:
+                        raw_h = os.read(helper_out_fd, 4096)
+                    except BlockingIOError:
+                        break
+                    except OSError:
+                        raw_h = b""
+                        break
+                    if not raw_h:
+                        rc = helper_proc.poll() if helper_proc else None
+                        if not helper_ready:
+                            emit({
+                                "type": "status",
+                                "ok": False,
+                                "reason": "auth_cancelled",
+                                "detail": "Authorization was cancelled or denied. Casting stopped.",
+                                "code": rc,
+                            })
+                            exit_code = 1
+                        running = False
+                        break
+                    helper_buf.extend(raw_h)
+                if not running or not drain_helper_frames():
+                    break
 
             cur_boot_offset = boottime_offset()
             if (
@@ -1081,274 +1557,64 @@ def main() -> int:
                 and (cur_boot_offset - last_boot_offset) > 1.5
             ):
                 last_boot_offset = cur_boot_offset
-                for mod_set in held_mods.values():
-                    mod_set.clear()
-                solo_mods.clear()
-                for info in devices.values():
-                    info["tap"] = None
-                    info["tool_fingers"] = 1
-                if last_mods:
-                    last_mods = []
-                    emit({"type": "mods", "mods": []})
-                reset_xkb_modifiers()
-                probed_paths.clear()
-                devices, _, _ = probe_devices(
-                    evdev, devices, probed_paths=probed_paths, include_mouse=enable_mouse
-                )
-                refresh_terminal_auth(force=True)
-                fd_map = {info["fd"]: info for info in devices.values()}
+                clear_input_state()
+                if not use_helper and not host_paused:
+                    probed_paths.clear()
+                    devices, _, _ = probe_devices(
+                        evdev, devices, probed_paths=probed_paths, include_mouse=enable_mouse
+                    )
+                if not host_paused:
+                    refresh_terminal_auth(force=True)
+                fd_map = {} if (use_helper or host_paused) else {info["fd"]: info for info in devices.values()}
                 readable = [rfd for rfd in readable if rfd in fd_map]
             elif cur_boot_offset is not None:
                 last_boot_offset = cur_boot_offset
 
-            if not readable and terminal_auth_paused:
+            if not readable and terminal_auth_paused and not host_paused:
                 refresh_terminal_auth(force=True)
 
-            for rfd in readable:
-                info = fd_map.get(rfd)
-                if not info:
-                    continue
+            if not use_helper and not host_paused:
+                for rfd in readable:
+                    info = fd_map.get(rfd)
+                    if not info:
+                        continue
 
-                while True:
-                    try:
-                        raw = os.read(rfd, INPUT_EVENT.size * 16)
-                    except BlockingIOError:
-                        break
-                    except OSError as exc:
-                        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
-                            break
-                        devices.pop(info["path"], None)
-                        probed_paths.discard(info["path"])
+                    while True:
                         try:
-                            os.close(rfd)
-                        except OSError:
-                            pass
-                        for mod_set in held_mods.values():
-                            stale = {item for item in mod_set if item[0] == rfd}
-                            mod_set -= stale
-                        next_mods = ordered_mods(held_mods)
-                        if next_mods != last_mods:
-                            last_mods = next_mods
-                            emit({"type": "mods", "mods": next_mods})
-                        if not any(held_mods.values()):
-                            reset_xkb_modifiers()
-                        break
-
-                    if not raw:
-                        break
-
-                    usable = len(raw) - (len(raw) % INPUT_EVENT.size)
-                    now_mono = time.monotonic()
-                    for offset in range(0, usable, INPUT_EVENT.size):
-                        _sec, _usec, ev_type, code, value = INPUT_EVENT.unpack_from(raw, offset)
-
-                        if enable_mouse and (info.get("touchpad") or info.get("touchscreen")) and ev_type == EV_ABS:
-                            tap = info.get("tap")
-                            if tap is not None:
-                                if (now_mono - tap["t0"]) > 0.28:
-                                    info["tap"] = None
-                                elif code in (ABS_X, ABS_MT_POSITION_X):
-                                    if tap["sx"] is None:
-                                        tap["sx"] = value
-                                    tap["dx"] = max(tap["dx"], abs(value - tap["sx"]))
-                                    if tap["dx"] / max(1, info["x_span"]) > 0.05:
-                                        info["tap"] = None
-                                elif code in (ABS_Y, ABS_MT_POSITION_Y):
-                                    if tap["sy"] is None:
-                                        tap["sy"] = value
-                                    tap["dy"] = max(tap["dy"], abs(value - tap["sy"]))
-                                    if tap["dy"] / max(1, info["y_span"]) > 0.05:
-                                        info["tap"] = None
-                            continue
-
-                        if ev_type != EV_KEY:
-                            continue
-
-                        if enable_mouse and info.get("touchpad"):
-                            if code == BTN_TOOL_DOUBLETAP:
-                                info["tool_fingers"] = 2 if value == 1 else 1
-                                if value == 1 and info.get("tap") is not None:
-                                    info["tap"]["fingers"] = max(info["tap"]["fingers"], 2)
-                                continue
-                            if code == BTN_TOOL_TRIPLETAP:
-                                info["tool_fingers"] = 3 if value == 1 else 1
-                                if value == 1 and info.get("tap") is not None:
-                                    info["tap"]["fingers"] = max(info["tap"]["fingers"], 3)
-                                continue
-                            if code == BTN_TOOL_FINGER:
-                                if value == 1:
-                                    info["tool_fingers"] = max(1, info.get("tool_fingers", 1))
-                                elif value == 0:
-                                    info["tool_fingers"] = 1
-                                continue
-                            if code == BTN_TOUCH:
-                                if value == 1:
-                                    info["tap"] = {
-                                        "t0": now_mono,
-                                        "sx": None,
-                                        "sy": None,
-                                        "dx": 0,
-                                        "dy": 0,
-                                        "fingers": max(1, info.get("tool_fingers", 1)),
-                                        "phys": False,
-                                    }
-                                elif value == 0 and info.get("tap") is not None:
-                                    tap = info["tap"]
-                                    info["tap"] = None
-                                    dt = now_mono - tap["t0"]
-                                    moved_x = tap["dx"] / max(1, info["x_span"])
-                                    moved_y = tap["dy"] / max(1, info["y_span"])
-                                    if not tap["phys"] and dt <= 0.28 and moved_x <= 0.05 and moved_y <= 0.05:
-                                        btn = "left"
-                                        if tap["fingers"] == 2:
-                                            btn = "right"
-                                        elif tap["fingers"] >= 3:
-                                            btn = "middle"
-                                        cx, cy = (None, None)
-                                        if enable_cursor:
-                                            if not sock_path:
-                                                sock_path = hyprland_socket_path()
-                                            cx, cy = query_cursor_pos(sock_path)
-                                        solo_mods.clear()
-                                        last_auth_check_mono = -1.0
-                                        emit({
-                                            "type": "mouse",
-                                            "button": btn,
-                                            "mods": ordered_mods(held_mods),
-                                            "x": cx,
-                                            "y": cy,
-                                        })
-                                continue
-
-                        if enable_mouse and info.get("touchscreen"):
-                            if code == BTN_TOUCH:
-                                if value == 1:
-                                    info["tap"] = {
-                                        "t0": now_mono,
-                                        "sx": None,
-                                        "sy": None,
-                                        "dx": 0,
-                                        "dy": 0,
-                                    }
-                                elif value == 0 and info.get("tap") is not None:
-                                    tap = info["tap"]
-                                    info["tap"] = None
-                                    dt = now_mono - tap["t0"]
-                                    moved_x = tap["dx"] / max(1, info["x_span"])
-                                    moved_y = tap["dy"] / max(1, info["y_span"])
-                                    if dt <= 0.28 and moved_x <= 0.05 and moved_y <= 0.05:
-                                        cx, cy = (None, None)
-                                        if enable_cursor:
-                                            if not sock_path:
-                                                sock_path = hyprland_socket_path()
-                                            cx, cy = query_cursor_pos(sock_path)
-                                        solo_mods.clear()
-                                        last_auth_check_mono = -1.0
-                                        emit({
-                                            "type": "mouse",
-                                            "button": "touch",
-                                            "mods": ordered_mods(held_mods),
-                                            "x": cx,
-                                            "y": cy,
-                                        })
-                            continue
-
-                        if code in MOUSE_BUTTONS:
-                            if enable_mouse and value == 1:
-                                if info.get("touchpad") and info.get("tap") is not None:
-                                    info["tap"]["phys"] = True
-                                cx, cy = (None, None)
-                                if enable_cursor:
-                                    if not sock_path:
-                                        sock_path = hyprland_socket_path()
-                                    cx, cy = query_cursor_pos(sock_path)
-                                solo_mods.clear()
-                                last_auth_check_mono = -1.0
-                                emit({
-                                    "type": "mouse",
-                                    "button": MOUSE_BUTTONS[code],
-                                    "mods": ordered_mods(held_mods),
-                                    "x": cx,
-                                    "y": cy,
-                                })
-                            continue
-
-                        if code in MOD_KEY_CODES:
-                            mod_name = MOD_KEY_CODES[code]
-                            if value == 1:
-                                solo_mods.clear()
-                                if not any(held_mods.values()):
-                                    solo_mods.add((rfd, code))
-                                held_mods[mod_name].add((rfd, code))
-                                xkb.xkb_state_update_key(xkb_state, code + 8, XKB_KEY_DOWN)
-                            elif value == 0:
-                                was_solo = (rfd, code) in solo_mods
-                                solo_mods.discard((rfd, code))
-                                held_mods[mod_name].discard((rfd, code))
-                                xkb.xkb_state_update_key(xkb_state, code + 8, XKB_KEY_UP)
-                                if was_solo and not any(held_mods.values()):
-                                    if not refresh_terminal_auth(now_mono, force=(mod_name != "shift")):
-                                        mod_label = MOD_DISPLAY_NAMES.get(mod_name, mod_name.title())
-                                        emit({
-                                            "type": "key",
-                                            "code": code,
-                                            "key": mod_label,
-                                            "baseKey": mod_label,
-                                            "text": "",
-                                            "mods": [],
-                                            "repeat": False,
-                                            "special": True,
-                                            "printable": False,
-                                            "soloMod": True,
-                                        })
+                            raw = os.read(rfd, INPUT_EVENT.size * 16)
+                        except BlockingIOError:
+                            break
+                        except OSError as exc:
+                            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                                break
+                            devices.pop(info["path"], None)
+                            probed_paths.discard(info["path"])
+                            try:
+                                os.close(rfd)
+                            except OSError:
+                                pass
+                            for mod_set in held_mods.values():
+                                stale = {item for item in mod_set if item[0] == rfd}
+                                mod_set -= stale
                             next_mods = ordered_mods(held_mods)
                             if next_mods != last_mods:
                                 last_mods = next_mods
-                                if not refresh_terminal_auth(now_mono, force=(mod_name != "shift" and value == 1)):
-                                    emit({"type": "mods", "mods": next_mods})
-                            continue
+                                emit({"type": "mods", "mods": next_mods})
+                            if not any(held_mods.values()):
+                                reset_xkb_modifiers()
+                            break
 
-                        if value == 0:
-                            xkb.xkb_state_update_key(xkb_state, code + 8, XKB_KEY_UP)
-                            continue
+                        if not raw:
+                            break
 
-                        solo_mods.clear()
-                        is_repeat = value == 2
-                        if value == 1:
-                            xkb.xkb_state_update_key(xkb_state, code + 8, XKB_KEY_DOWN)
-
-                        active_mods = ordered_mods(held_mods)
-                        has_cmd_mod = any(m != "shift" for m in active_mods)
-                        is_enter_or_ctrl_line = (
-                            code in (KEY_ENTER, KEY_KPENTER)
-                            or ("ctrl" in active_mods and code in (KEY_J, KEY_M, KEY_C, KEY_D))
-                        )
-                        if is_enter_or_ctrl_line:
-                            enter_grace_until = max(enter_grace_until, now_mono + 0.45)
-                        if refresh_terminal_auth(now_mono, force=(has_cmd_mod or is_enter_or_ctrl_line), is_repeat=is_repeat):
-                            continue
-                        parsed = classify_key(evdev, xkb, xkb_state, base_xkb_state, code, active_mods)
-                        if parsed is not None:
-                            # Laptops often echo hardware hotkeys on both HID/WMI and AT keyboard nodes.
-                            if not is_repeat and not active_mods and code >= 102 and parsed["special"]:
-                                prev_hot = last_hotkey_seen.get(parsed["key"])
-                                if prev_hot and prev_hot[1] != rfd and (now_mono - prev_hot[0]) <= 0.04:
-                                    continue
-                                last_hotkey_seen[parsed["key"]] = (now_mono, rfd)
-                            emit({
-                                "type": "key",
-                                "code": code,
-                                "key": parsed["key"],
-                                "baseKey": parsed["baseKey"],
-                                "text": parsed["text"],
-                                "mods": active_mods,
-                                "repeat": is_repeat,
-                                "special": parsed["special"],
-                                "printable": parsed["printable"],
-                            })
+                        usable = len(raw) - (len(raw) % INPUT_EVENT.size)
+                        now_mono = time.monotonic()
+                        for offset in range(0, usable, INPUT_EVENT.size):
+                            _sec, _usec, ev_type, code, value = INPUT_EVENT.unpack_from(raw, offset)
+                            process_event(info, rfd, ev_type, code, value, now_mono)
 
             now = time.monotonic()
-            if running and now - last_probe >= 5.0:
+            if running and not use_helper and not host_paused and now - last_probe >= 5.0:
                 last_probe = now
                 devices, _, _ = probe_devices(
                     evdev, devices, probed_paths=probed_paths, include_mouse=enable_mouse
@@ -1358,16 +1624,13 @@ def main() -> int:
                         k: v for k, v in last_hotkey_seen.items() if (now - v[0]) <= 1.0
                     }
     finally:
+        stop_helper(helper_proc)
         for pipe_fd in (stop_rfd, stop_wfd):
             try:
                 os.close(pipe_fd)
             except OSError:
                 pass
-        for info in devices.values():
-            try:
-                os.close(info["fd"])
-            except OSError:
-                pass
+        close_direct_devices(devices, probed_paths)
         if base_xkb_state:
             xkb.xkb_state_unref(base_xkb_state)
         if xkb_state:
@@ -1377,7 +1640,7 @@ def main() -> int:
         if ctx:
             xkb.xkb_context_unref(ctx)
 
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":
