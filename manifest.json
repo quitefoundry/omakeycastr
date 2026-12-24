@@ -1,0 +1,210 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.quitefoundry.omakeycastr",
+  "name": "OmaKeyCastr",
+  "version": "1.2.0",
+  "author": "quitefoundry",
+  "license": "MIT",
+  "description": "Keystroke, shortcut, and pointer visualizer for Omarchy with Default rising bezels, Svelte live-modifier bezel, Minimal keycap HUD, and pointer/touch ripples.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "OmaKeyCastr",
+    "description": "Passive, click-through KeyCastr visualizer (Default, Svelte & Minimal) with mouse/touch pointer rings and privacy auto-pause.",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "visualizer": "default",
+      "mouseMode": "pointer",
+      "displayMode": "command",
+      "applyModifiers": true,
+      "svelteDisplayAll": true,
+      "minimalDisplayModifiers": true,
+      "minimalDisplaySpecial": true,
+      "minimalDisplayAll": true,
+      "minimalAnchorRight": false,
+      "minimalBezelSize": 80,
+      "minimalFontSize": 58,
+      "minimalBorderRadius": 10,
+      "symbolStyle": "symbols",
+      "bezelTheme": "theme",
+      "textTheme": "auto",
+      "corner": "bottom-left",
+      "fontSize": 22,
+      "lineBreakDelayMs": 500,
+      "lingerMs": 2000,
+      "fadeMs": 200,
+      "maxRows": 5,
+      "autoPauseSensitive": true,
+      "browserCommandOnly": true
+    },
+    "schema": [
+      {
+        "key": "visualizer",
+        "type": "string",
+        "label": "Selected Visualizer",
+        "description": "default (rising bezels), svelte (live modifier bar), or minimal (single keycap HUD).",
+        "defaultValue": "default"
+      },
+      {
+        "key": "mouseMode",
+        "type": "string",
+        "label": "Display Mouse Events",
+        "description": "none, pointer (cursor ring), visualizer (bezel glyph), or both.",
+        "defaultValue": "pointer"
+      },
+      {
+        "key": "displayMode",
+        "type": "string",
+        "label": "Display Mode",
+        "description": "command (Command keys only), modified (All modified keys), or all.",
+        "defaultValue": "command"
+      },
+      {
+        "key": "applyModifiers",
+        "type": "boolean",
+        "label": "Apply Modifiers",
+        "description": "Resolve Shift/AltGr into uppercase/symbols when displaying all keys.",
+        "defaultValue": true
+      },
+      {
+        "key": "svelteDisplayAll",
+        "type": "boolean",
+        "label": "Svelte: Display all keystrokes",
+        "description": "Show all typing in Svelte visualizer (turn off for command chords only).",
+        "defaultValue": true
+      },
+      {
+        "key": "minimalDisplayModifiers",
+        "type": "boolean",
+        "label": "Minimal: Modifier keys",
+        "description": "Show modifier keycaps in Minimal visualizer.",
+        "defaultValue": true
+      },
+      {
+        "key": "minimalDisplaySpecial",
+        "type": "boolean",
+        "label": "Minimal: Special & navigation keys",
+        "description": "Show special and navigation keys in Minimal visualizer.",
+        "defaultValue": true
+      },
+      {
+        "key": "minimalDisplayAll",
+        "type": "boolean",
+        "label": "Minimal: All keys",
+        "description": "Show regular keystrokes in Minimal visualizer.",
+        "defaultValue": true
+      },
+      {
+        "key": "minimalAnchorRight",
+        "type": "boolean",
+        "label": "Minimal: Anchor right",
+        "description": "Grow Minimal HUD leftward from the right edge instead of rightward from left.",
+        "defaultValue": false
+      },
+      {
+        "key": "minimalBezelSize",
+        "type": "number",
+        "label": "Minimal: Bezel size (px)",
+        "description": "Height and slot width of Minimal keycap HUD (48 to 160).",
+        "defaultValue": 80
+      },
+      {
+        "key": "minimalFontSize",
+        "type": "number",
+        "label": "Minimal: Font size (px)",
+        "description": "Keycap font size inside Minimal HUD (20 to 136).",
+        "defaultValue": 58
+      },
+      {
+        "key": "minimalBorderRadius",
+        "type": "number",
+        "label": "Minimal: Border radius (px)",
+        "description": "Corner roundness of Minimal HUD (0 to 32).",
+        "defaultValue": 10
+      },
+      {
+        "key": "symbolStyle",
+        "type": "string",
+        "label": "Modifier style",
+        "description": "Use modifier glyphs (⌃ ⌥ ⇧ ⌘) or text labels.",
+        "defaultValue": "symbols"
+      },
+      {
+        "key": "bezelTheme",
+        "type": "string",
+        "label": "Bezel color",
+        "description": "theme, dark, black, cyan, or accent.",
+        "defaultValue": "theme"
+      },
+      {
+        "key": "textTheme",
+        "type": "string",
+        "label": "Text color",
+        "description": "auto, white, accent, or dark.",
+        "defaultValue": "auto"
+      },
+      {
+        "key": "corner",
+        "type": "string",
+        "label": "Screen placement",
+        "description": "Overlay corner: bottom-left, bottom-center, bottom-right, top-left, or top-right.",
+        "defaultValue": "bottom-left"
+      },
+      {
+        "key": "fontSize",
+        "type": "number",
+        "label": "Font size (px)",
+        "description": "Size of keystrokes on the bezel (12 to 48).",
+        "defaultValue": 22
+      },
+      {
+        "key": "lineBreakDelayMs",
+        "type": "number",
+        "label": "Line break delay (ms)",
+        "description": "Pause before starting a new bezel line when typing (100 to 1500).",
+        "defaultValue": 500
+      },
+      {
+        "key": "lingerMs",
+        "type": "number",
+        "label": "Linger time (ms)",
+        "description": "How long text remains opaque before fading (200 to 5000).",
+        "defaultValue": 2000
+      },
+      {
+        "key": "fadeMs",
+        "type": "number",
+        "label": "Fade duration (ms)",
+        "description": "Duration of smooth linear fade-out effect (0 to 1000).",
+        "defaultValue": 200
+      },
+      {
+        "key": "maxRows",
+        "type": "number",
+        "label": "Max visible rows",
+        "description": "Maximum stacked bezels in Default visualizer (1 to 8).",
+        "defaultValue": 5
+      },
+      {
+        "key": "autoPauseSensitive",
+        "type": "boolean",
+        "label": "Auto-pause on password windows",
+        "description": "Pause casting while locked or focusing password managers, polkit, pinentry, Incognito, or browser login pages.",
+        "defaultValue": true
+      },
+      {
+        "key": "browserCommandOnly",
+        "type": "boolean",
+        "label": "Shortcuts only in browsers",
+        "description": "Hide regular typed text, usernames, passwords, and URLs in web browsers while still showing keyboard shortcuts and clicks.",
+        "defaultValue": true
+      }
+    ]
+  }
+}

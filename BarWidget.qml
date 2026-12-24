@@ -1,0 +1,1783 @@
+pragma ComponentBehavior: Bound
+import QtQuick
+import QtQuick.Controls
+import Quickshell
+import Quickshell.Hyprland
+import Quickshell.Io
+import Quickshell.Wayland
+import qs.Commons as Commons
+import qs.Ui
+import "Model.js" as Model
+
+BarWidget {
+  id: root
+  moduleName: "io.github.quitefoundry.omakeycastr"
+
+  property bool casting: false
+  property bool popupOpen: false
+  property var pills: []
+  property var ripples: []
+  property var activeMods: []
+  property int nextPillId: 1
+  property int nextRippleId: 1
+  property bool permissionDenied: false
+  property bool reloginRequired: false
+  property string statusError: ""
+  property int deviceCount: 0
+  property string activeLayout: "us"
+  property bool copiedCommand: false
+  property bool copiedIpc: false
+  property int testCycleIndex: 0
+  property string activeTab: "display"
+
+  property string visualizer: Model.normalizeVisualizer(setting("visualizer", "default"))
+  property string mouseMode: Model.normalizeMouseMode(setting("mouseMode", "pointer"))
+  property string displayMode: Model.normalizeDisplayMode(setting("displayMode", "command"))
+  property bool applyModifiers: setting("applyModifiers", true) !== false
+  property bool svelteDisplayAll: setting("svelteDisplayAll", true) !== false
+  property bool minimalDisplayModifiers: setting("minimalDisplayModifiers", true) !== false
+  property bool minimalDisplaySpecial: setting("minimalDisplaySpecial", true) !== false
+  property bool minimalDisplayAll: setting("minimalDisplayAll", true) !== false
+  property bool minimalAnchorRight: setting("minimalAnchorRight", false) === true
+  property int minimalBezelSize: Math.round(Model.clamp(setting("minimalBezelSize", 80), 48, 160, 80))
+  property int minimalFontSize: Math.round(Model.clamp(setting("minimalFontSize", 58), 20, Math.floor(0.85 * minimalBezelSize), 58))
+  property int minimalBorderRadius: Math.round(Model.clamp(setting("minimalBorderRadius", 10), 0, 32, 10))
+  property string symbolStyle: Model.normalizeSymbolStyle(setting("symbolStyle", "symbols"))
+  property string bezelTheme: Model.normalizeBezelTheme(setting("bezelTheme", "theme"))
+  property string textTheme: Model.normalizeTextTheme(setting("textTheme", "auto"))
+  property string corner: Model.normalizeCorner(setting("corner", "bottom-left"))
+  property int fontSize: Math.round(Model.clamp(setting("fontSize", 22), 12, 48, 22))
+  property int lineBreakDelayMs: Math.round(Model.clamp(setting("lineBreakDelayMs", 500), 100, 1500, 500))
+  property int lingerMs: Math.round(Model.clamp(setting("lingerMs", 2000), 200, 5000, 2000))
+  property int fadeMs: Math.round(Model.clamp(setting("fadeMs", 200), 0, 1000, 200))
+  property int maxRows: Math.round(Model.clamp(setting("maxRows", 5), 1, 8, 5))
+  property bool autoPauseSensitive: setting("autoPauseSensitive", true) !== false
+  property bool browserCommandOnly: setting("browserCommandOnly", true) !== false
+  property bool terminalAuthPaused: false
+  property bool applyingSync: false
+  property bool primarySettled: false
+  readonly property bool opened: popupOpen
+
+  readonly property var peerWidgets: root.bar && typeof root.bar.moduleWidgets === "function"
+    ? root.bar.moduleWidgets(root.moduleName) : []
+  readonly property bool isPrimaryHost: !!root.bar && (peerWidgets.length === 0 || peerWidgets[0] === root)
+  readonly property string focusedScreenName: Hyprland.focusedMonitor ? String(Hyprland.focusedMonitor.name || "") : ""
+
+  readonly property var activeToplevel: ToplevelManager.activeToplevel
+  readonly property string activeAppId: activeToplevel ? String(activeToplevel.appId || "") : ""
+  readonly property string activeTitle: activeToplevel ? String(activeToplevel.title || "") : ""
+  readonly property bool sessionLocked: !!(root.bar && root.bar.sessionLocked)
+  readonly property bool sensitiveFocused: root.autoPauseSensitive && (Model.isSensitiveWindow(activeAppId, activeTitle) || root.terminalAuthPaused)
+  readonly property bool browserFocused: Model.isBrowserWindow(activeAppId)
+  readonly property bool browserPrivacyActive: root.browserCommandOnly && root.browserFocused
+  readonly property bool effectivePaused: root.sessionLocked || root.sensitiveFocused
+
+  readonly property string readerPath: decodeURIComponent(
+    String(Qt.resolvedUrl("keycastr-reader.py")).replace(/^file:\/\//, ""))
+  readonly property string stateDirPath: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/omarchy"
+  readonly property string stateFilePath: stateDirPath + "/omakeycastr.json"
+  readonly property string groupCommand: "sudo usermod -aG input $USER"
+  readonly property string ipcToggleCommand: "omarchy-shell io.github.quitefoundry.omakeycastr toggle"
+  readonly property bool wantReader: root.primarySettled && root.casting && !root.sessionLocked && !root.permissionDenied
+  readonly property bool shouldRunReader: wantReader && !root.readerCommandRestarting && !root.readerRetryCooldown
+  readonly property bool readerWantMouse: root.mouseMode !== "none"
+  readonly property bool readerWantCursor: root.mouseMode === "pointer" || root.mouseMode === "both"
+  readonly property var readerCommand: {
+    const cmd = ["python3", root.readerPath]
+    if (!readerWantMouse) cmd.push("--no-mouse")
+    else if (!readerWantCursor) cmd.push("--no-cursor")
+    return cmd
+  }
+  property bool readerCommandRestarting: false
+  property bool readerRetryCooldown: false
+  property int readerRestartAttempts: 0
+
+  readonly property color panelTextColor: Commons.Color.popups.text
+  readonly property color panelMutedColor: Qt.darker(panelTextColor, 1.45)
+  readonly property color panelAccentColor: Commons.Color.accent
+  readonly property color panelUrgentColor: Commons.Color.urgent
+  readonly property string panelFontFamily: root.bar && root.bar.fontFamily ? root.bar.fontFamily : Commons.Style.font.family
+
+  Commons.Translations {
+    id: strings
+    directory: Qt.resolvedUrl("i18n")
+  }
+
+  function close() {
+    popupOpen = false
+  }
+
+  function open() {
+    popupOpen = true
+  }
+
+  function togglePopup() {
+    popupOpen = !popupOpen
+  }
+
+  function currentConfig() {
+    return {
+      visualizer: root.visualizer,
+      mouseMode: root.mouseMode,
+      displayMode: root.displayMode,
+      applyModifiers: root.applyModifiers,
+      svelteDisplayAll: root.svelteDisplayAll,
+      minimalDisplayModifiers: root.minimalDisplayModifiers,
+      minimalDisplaySpecial: root.minimalDisplaySpecial,
+      minimalDisplayAll: root.minimalDisplayAll,
+      minimalAnchorRight: root.minimalAnchorRight,
+      minimalBezelSize: root.minimalBezelSize,
+      minimalFontSize: root.minimalFontSize,
+      minimalBorderRadius: root.minimalBorderRadius,
+      symbolStyle: root.symbolStyle,
+      bezelTheme: root.bezelTheme,
+      textTheme: root.textTheme,
+      corner: root.corner,
+      fontSize: root.fontSize,
+      lineBreakDelayMs: root.lineBreakDelayMs,
+      lingerMs: root.lingerMs,
+      fadeMs: root.fadeMs,
+      maxRows: root.maxRows,
+      autoPauseSensitive: root.autoPauseSensitive,
+      browserCommandOnly: root.browserCommandOnly
+    }
+  }
+
+  function saveState() {
+    if (root.applyingSync) return
+    const payload = currentConfig()
+    payload.casting = root.casting
+    stateFile.setText(JSON.stringify(payload, null, 2) + "\n")
+    const peers = root.peerWidgets
+    for (let i = 0; i < peers.length; i++) {
+      const peer = peers[i]
+      if (peer && peer !== root && typeof peer.applyStateObject === "function") {
+        peer.applyStateObject(payload)
+      }
+    }
+  }
+
+  function applyNormalizedConfig(norm) {
+    root.visualizer = norm.visualizer
+    root.mouseMode = norm.mouseMode
+    root.displayMode = norm.displayMode
+    root.applyModifiers = norm.applyModifiers
+    root.svelteDisplayAll = norm.svelteDisplayAll
+    root.minimalDisplayModifiers = norm.minimalDisplayModifiers
+    root.minimalDisplaySpecial = norm.minimalDisplaySpecial
+    root.minimalDisplayAll = norm.minimalDisplayAll
+    root.minimalAnchorRight = norm.minimalAnchorRight
+    root.minimalBezelSize = norm.minimalBezelSize
+    root.minimalFontSize = norm.minimalFontSize
+    root.minimalBorderRadius = norm.minimalBorderRadius
+    root.symbolStyle = norm.symbolStyle
+    root.bezelTheme = norm.bezelTheme
+    root.textTheme = norm.textTheme
+    root.corner = norm.corner
+    root.fontSize = norm.fontSize
+    root.lineBreakDelayMs = norm.lineBreakDelayMs
+    root.lingerMs = norm.lingerMs
+    root.fadeMs = norm.fadeMs
+    root.maxRows = norm.maxRows
+    root.autoPauseSensitive = norm.autoPauseSensitive
+    root.browserCommandOnly = norm.browserCommandOnly
+  }
+
+  function applyStateObject(obj) {
+    if (!obj || typeof obj !== "object") return
+    root.applyingSync = true
+    try {
+      const norm = Model.normalizeConfig(obj)
+      applyNormalizedConfig(norm)
+      if (obj.casting !== undefined) root.casting = obj.casting === true
+    } finally {
+      root.applyingSync = false
+    }
+  }
+
+  function applyStateText(rawText) {
+    const text = String(rawText || "").trim()
+    if (!text) return
+    try {
+      const parsed = JSON.parse(text)
+      applyStateObject(parsed)
+    } catch (e) {}
+  }
+
+  function resetDefaults() {
+    applyNormalizedConfig(Model.normalizeConfig({}))
+    saveState()
+  }
+
+  function setMinimalFontSize(v) {
+    const nextFont = Math.round(Model.clamp(v, 20, 136, 58))
+    const neededBezel = Math.ceil(nextFont / 0.85)
+    if (neededBezel > root.minimalBezelSize) {
+      root.minimalBezelSize = Math.min(160, neededBezel)
+    }
+    root.minimalFontSize = Math.min(nextFont, Math.floor(0.85 * root.minimalBezelSize))
+  }
+
+  function setMinimalBezelSize(v) {
+    const nextBezel = Math.round(Model.clamp(v, 48, 160, 80))
+    root.minimalBezelSize = nextBezel
+    const maxFont = Math.floor(0.85 * nextBezel)
+    if (root.minimalFontSize > maxFont) root.minimalFontSize = maxFont
+  }
+
+  function setCasting(enabled) {
+    const want = enabled === true
+    if (want) {
+      root.permissionDenied = false
+      root.reloginRequired = false
+      root.statusError = ""
+    } else {
+      root.terminalAuthPaused = false
+      clearPills()
+      root.activeMods = []
+    }
+    root.casting = want
+    saveState()
+  }
+
+  function toggleCasting() {
+    setCasting(!root.casting)
+  }
+
+  function forwardToPrimary(method) {
+    const peers = root.peerWidgets
+    for (let i = 0; i < peers.length; i++) {
+      const peer = peers[i]
+      if (peer && peer !== root && peer.isPrimaryHost && typeof peer[method] === "function") {
+        peer[method]()
+        return true
+      }
+    }
+    return false
+  }
+
+  function clearPills() {
+    if (!root.isPrimaryHost) {
+      forwardToPrimary("clearPills")
+      return
+    }
+    if (root.pills.length > 0) root.pills = []
+    if (root.ripples.length > 0) root.ripples = []
+    pruneTimer.stop()
+    rippleTimer.stop()
+  }
+
+  function fireTestPill() {
+    if (!root.isPrimaryHost) {
+      forwardToPrimary("fireTestPill")
+      return
+    }
+    const samples = [
+      { type: "key", key: "Space", baseKey: "Space", text: "", mods: ["super"], special: true, printable: false, preview: true },
+      { type: "key", key: "C", baseKey: "c", text: "", mods: ["super"], special: false, printable: false, preview: true },
+      { type: "key", key: "Escape", baseKey: "Escape", text: "", mods: [], special: true, printable: false, preview: true },
+      { type: "mouse", button: "left", mods: [], x: 400, y: 300, preview: true },
+      { type: "key", key: "h", baseKey: "h", text: "h", mods: [], special: false, printable: true, preview: true }
+    ]
+    const ev = samples[root.testCycleIndex % samples.length]
+    root.testCycleIndex++
+    if (ev.key === "h") {
+      const word = "omakeycastr"
+      for (let i = 0; i < word.length; i++) {
+        ingestEvent({ type: "key", key: word.charAt(i), baseKey: word.charAt(i), text: word.charAt(i), mods: [], special: false, printable: true }, true)
+      }
+      return
+    }
+    ingestEvent(ev, true)
+  }
+
+  function recheckPermissions() {
+    if (checkProc.running) return
+    root.statusError = ""
+    checkProc.running = true
+  }
+
+  function copyGroupCommand() {
+    if (copyProc.running) return
+    copyProc.running = true
+  }
+
+  function copyIpcCommand() {
+    if (copyIpcProc.running) return
+    copyIpcProc.running = true
+  }
+
+  function monitorNameForPoint(px, py) {
+    if (!isFinite(px) || !isFinite(py)) return root.focusedScreenName
+    const screens = Quickshell.screens
+    for (let i = 0; i < screens.length; i++) {
+      const sc = screens[i]
+      if (!sc || !sc.name || sc.name === "FALLBACK" || sc.width <= 0 || sc.height <= 0) continue
+      const mon = Hyprland.monitorFor(sc)
+      const ox = mon ? Number(mon.x || 0) : 0
+      const oy = mon ? Number(mon.y || 0) : 0
+      if (px >= ox && px < ox + sc.width && py >= oy && py < oy + sc.height) {
+        return String(sc.name)
+      }
+    }
+    return root.focusedScreenName
+  }
+
+  function ingestEvent(ev, isTestPreview) {
+    if (!root.isPrimaryHost || !ev) return
+    const now = Date.now()
+    const baseCfg = currentConfig()
+    const cfg = isTestPreview === true ? baseCfg : Model.applyBrowserPrivacy(baseCfg, root.browserFocused)
+
+    const evScreen = (ev.type === "mouse" && isFinite(Number(ev.x)) && isFinite(Number(ev.y)) && isTestPreview !== true)
+      ? monitorNameForPoint(Number(ev.x), Number(ev.y))
+      : root.focusedScreenName
+    const scopedEv = Object.assign({}, ev, { screen: evScreen })
+
+    if (scopedEv.type === "mouse" && Model.shouldShowMouseAtPointer(cfg)) {
+      const rRes = Model.pushPointerRipple(root.ripples, scopedEv, now, root.nextRippleId)
+      root.nextRippleId = rRes.nextId
+      if (rRes.changed) {
+        root.ripples = rRes.ripples
+        scheduleRipplePrune()
+      }
+    }
+
+    const res = Model.pushEvent(root.pills, scopedEv, cfg, now, root.nextPillId)
+    root.nextPillId = res.nextId
+    if (res.changed) {
+      root.pills = res.pills
+      schedulePrune(now)
+    }
+  }
+
+  function schedulePrune(knownNowMs) {
+    if (!root.isPrimaryHost) return
+    const now = knownNowMs !== undefined ? knownNowMs : Date.now()
+    const res = Model.tickPills(root.pills, now)
+    if (res.changed) root.pills = res.pills
+    if (res.nextDelayMs > 0) {
+      pruneTimer.interval = res.nextDelayMs
+      pruneTimer.restart()
+    } else {
+      pruneTimer.stop()
+    }
+  }
+
+  function scheduleRipplePrune() {
+    if (!root.isPrimaryHost) return
+    const res = Model.pruneRipples(root.ripples, Date.now())
+    if (res.changed) root.ripples = res.ripples
+    if (res.nextDelayMs > 0) {
+      rippleTimer.interval = res.nextDelayMs
+      rippleTimer.restart()
+    } else {
+      rippleTimer.stop()
+    }
+  }
+
+  function handleReaderLine(line) {
+    const obj = Model.parseReaderLine(line)
+    if (!obj) return
+    if (obj.type === "status") {
+      if (obj.ok === true) {
+        root.readerRestartAttempts = 0
+        root.permissionDenied = false
+        root.reloginRequired = false
+        root.statusError = ""
+        root.deviceCount = Number(obj.devices || 0)
+        root.activeLayout = Model.sanitizeText(obj.layout || "us", 24)
+      } else {
+        root.reloginRequired = obj.reason === "relogin_required"
+        root.permissionDenied = obj.reason === "permission_denied" || root.reloginRequired
+        root.statusError = Model.sanitizeText(obj.detail || obj.reason || "Input reader error", 160)
+        if (root.casting) root.casting = false
+      }
+      return
+    }
+    if (obj.type === "pause") {
+      root.terminalAuthPaused = obj.paused === true
+      if (root.terminalAuthPaused && root.autoPauseSensitive) {
+        clearPills()
+        root.activeMods = []
+      }
+      return
+    }
+    if (!root.casting || root.effectivePaused) return
+    if (obj.type === "mods") {
+      if (root.visualizer === "svelte" || root.visualizer === "minimal") {
+        root.activeMods = Model.normalizeMods(obj.mods)
+      } else if (root.activeMods.length > 0) {
+        root.activeMods = []
+      }
+      return
+    }
+    ingestEvent(obj)
+  }
+
+  onVisualizerChanged: {
+    if (visualizer !== "svelte" && visualizer !== "minimal" && root.activeMods.length > 0) {
+      root.activeMods = []
+    }
+  }
+
+  onEffectivePausedChanged: {
+    if (root.isPrimaryHost && effectivePaused) {
+      clearPills()
+      if (root.activeMods.length > 0) root.activeMods = []
+    }
+  }
+
+  onBrowserPrivacyActiveChanged: {
+    if (root.isPrimaryHost && browserPrivacyActive) clearPills()
+  }
+
+  onSessionLockedChanged: {
+    if (!sessionLocked) {
+      root.readerRestartAttempts = 0
+      root.readerRetryCooldown = false
+      root.readerCommandRestarting = false
+    }
+  }
+
+  onIsPrimaryHostChanged: {
+    if (!isPrimaryHost) {
+      primarySettleTimer.stop()
+      root.primarySettled = false
+      root.pills = []
+      root.ripples = []
+      root.activeMods = []
+      pruneTimer.stop()
+      rippleTimer.stop()
+    } else {
+      primarySettleTimer.restart()
+    }
+  }
+
+  Component.onCompleted: {
+    if (root.isPrimaryHost) primarySettleTimer.restart()
+  }
+  Component.onDestruction: {
+    primarySettleTimer.stop()
+    readerRestartTimer.stop()
+    root.primarySettled = false
+  }
+
+  onWantReaderChanged: {
+    if (wantReader) {
+      root.readerRestartAttempts = 0
+      root.readerCommandRestarting = false
+      root.readerRetryCooldown = false
+      readerRestartTimer.stop()
+    } else {
+      root.readerCommandRestarting = false
+      root.readerRetryCooldown = false
+      root.terminalAuthPaused = false
+      readerRestartTimer.stop()
+    }
+  }
+
+  onReaderCommandChanged: {
+    if (root.wantReader && readerProc.running) {
+      root.readerRestartAttempts = 0
+      root.readerCommandRestarting = true
+    }
+  }
+
+  FileView {
+    id: stateFile
+    path: root.stateFilePath
+    blockLoading: true
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: root.applyStateText(text())
+  }
+
+  // Only runs while bezels are on screen or fading; completely idle otherwise.
+  Timer {
+    id: pruneTimer
+    repeat: false
+    running: false
+    onTriggered: root.schedulePrune()
+  }
+
+  // Only runs during the 380ms lifetime of a pointer click ripple.
+  Timer {
+    id: rippleTimer
+    repeat: false
+    running: false
+    onTriggered: root.scheduleRipplePrune()
+  }
+
+  Timer {
+    id: copyResetTimer
+    interval: 1600
+    repeat: false
+    running: false
+    onTriggered: root.copiedCommand = false
+  }
+
+  Timer {
+    id: copyIpcResetTimer
+    interval: 1600
+    repeat: false
+    running: false
+    onTriggered: root.copiedIpc = false
+  }
+
+  Timer {
+    id: primarySettleTimer
+    interval: 120
+    repeat: false
+    running: false
+    onTriggered: root.primarySettled = root.isPrimaryHost
+  }
+
+  Timer {
+    id: readerRestartTimer
+    interval: 900
+    repeat: false
+    running: false
+    onTriggered: root.readerRetryCooldown = false
+  }
+
+  Process {
+    id: readerProc
+    running: root.shouldRunReader
+    command: root.readerCommand
+    stdout: SplitParser {
+      onRead: function(line) { root.handleReaderLine(line) }
+    }
+    stderr: SplitParser {
+      onRead: function(line) { console.warn("omakeycastr reader:", line) }
+    }
+    onExited: function() {
+      root.terminalAuthPaused = false
+      if (root.readerCommandRestarting) {
+        Qt.callLater(function() {
+          if (root) root.readerCommandRestarting = false
+        })
+        return
+      }
+      if (root.wantReader && root.readerRestartAttempts < 3) {
+        root.readerRestartAttempts++
+        root.readerRetryCooldown = true
+        readerRestartTimer.restart()
+      }
+    }
+  }
+
+  Process {
+    id: checkProc
+    running: false
+    command: ["python3", root.readerPath, "--check"]
+    stdout: SplitParser {
+      onRead: function(line) { root.handleReaderLine(line) }
+    }
+  }
+
+  Process {
+    id: copyProc
+    running: false
+    command: ["wl-copy", root.groupCommand]
+    onExited: function(exitCode) {
+      if (exitCode === 0) {
+        root.copiedCommand = true
+        copyResetTimer.restart()
+      }
+    }
+  }
+
+  Process {
+    id: copyIpcProc
+    running: false
+    command: ["wl-copy", root.ipcToggleCommand]
+    onExited: function(exitCode) {
+      if (exitCode === 0) {
+        root.copiedIpc = true
+        copyIpcResetTimer.restart()
+      }
+    }
+  }
+
+  Loader {
+    id: overlayLoader
+    active: root.isPrimaryHost && (root.casting || root.pills.length > 0 || root.ripples.length > 0 || root.activeMods.length > 0)
+    sourceComponent: Component {
+      Item {
+        visible: false
+        width: 0
+        height: 0
+
+        Variants {
+          model: Quickshell.screens
+          delegate: CastOverlay {
+            bar: root.bar
+            focusedScreenName: root.focusedScreenName
+            casting: root.casting && !root.effectivePaused
+            pills: root.pills
+            ripples: root.ripples
+            activeMods: root.activeMods
+            visualizer: root.visualizer
+            symbolStyle: root.symbolStyle
+            bezelTheme: root.bezelTheme
+            textTheme: root.textTheme
+            corner: root.corner
+            fontSize: root.fontSize
+            fadeMs: root.fadeMs
+            minimalDisplayModifiers: root.minimalDisplayModifiers
+            minimalAnchorRight: root.minimalAnchorRight
+            minimalBezelSize: root.minimalBezelSize
+            minimalFontSize: root.minimalFontSize
+            minimalBorderRadius: root.minimalBorderRadius
+          }
+        }
+      }
+    }
+  }
+
+  Loader {
+    id: ipcLoader
+    active: root.primarySettled
+    sourceComponent: Component {
+      IpcHandler {
+        target: "io.github.quitefoundry.omakeycastr"
+
+        function toggle(): void { root.toggleCasting() }
+        function start(): void { root.setCasting(true) }
+        function stop(): void { root.setCasting(false) }
+        function open(): void { root.open() }
+        function openTab(tab: string): void {
+          root.activeTab = tab === "general" ? "general" : "display"
+          bodyScroll.contentY = 0
+          root.open()
+        }
+        function close(): void { root.close() }
+        function clear(): void { root.clearPills() }
+        function test(): void { root.fireTestPill() }
+      }
+    }
+  }
+
+  implicitWidth: button.implicitWidth
+  implicitHeight: button.implicitHeight
+
+  // Clean icon-only bar slot matching neighbor icon dimensions (12x12) and KeyCastr's ⌘ icon.
+  BarIconButton {
+    id: button
+    anchors.fill: parent
+    bar: root.bar
+    text: root.effectivePaused && root.casting ? "󰏦" : "󰘳"
+    active: root.casting && !root.effectivePaused
+    dimmed: !root.casting || root.permissionDenied
+    tooltipText: root.reloginRequired
+      ? strings.t("bar.tooltip.relogin")
+      : (root.permissionDenied
+        ? strings.t("bar.tooltip.noperm")
+        : (root.sessionLocked
+          ? strings.t("bar.tooltip.locked")
+          : (root.sensitiveFocused && root.casting
+            ? strings.t("bar.tooltip.paused")
+            : (root.browserPrivacyActive && root.casting
+              ? strings.t("bar.tooltip.browser")
+              : (root.casting ? strings.t("bar.tooltip.on") : strings.t("bar.tooltip.off"))))))
+
+    onPressed: function(mouseButton) {
+      if (mouseButton === Qt.RightButton) {
+        root.toggleCasting()
+      } else if (mouseButton === Qt.MiddleButton) {
+        root.fireTestPill()
+      } else {
+        root.togglePopup()
+      }
+    }
+  }
+
+  component OptionStrip: Row {
+    id: strip
+    property var options: []
+    property string value: ""
+    required property color foreground
+    required property color accent
+    required property string fontFamily
+    signal chosen(string val)
+
+    width: parent ? parent.width : Commons.Style.space(372)
+    spacing: Commons.Style.space(6)
+
+    Repeater {
+      model: strip.options
+      delegate: Button {
+        id: optBtn
+        required property var modelData
+        required property int index
+        width: Model.slotWidth(strip.width, strip.spacing, strip.options.length, optBtn.index)
+        text: optBtn.modelData.label
+        selected: strip.value === optBtn.modelData.value
+        bordered: true
+        foreground: strip.foreground
+        accent: strip.accent
+        fontFamily: strip.fontFamily
+        fontSize: Commons.Style.font.caption
+        horizontalPadding: Commons.Style.space(6)
+        verticalPadding: Commons.Style.space(4)
+        onClicked: strip.chosen(optBtn.modelData.value)
+      }
+    }
+  }
+
+  PopupCard {
+    id: popup
+    anchorItem: button
+    bar: root.bar
+    owner: root
+    open: root.popupOpen
+    contentWidth: popup.fittedContentWidth(Commons.Style.space(400))
+    contentHeight: popup.fittedContentHeight(popupColumn.implicitHeight)
+
+    readonly property bool anySliderDragging: fontSlider.dragging
+      || rowsSlider.dragging
+      || lineBreakSlider.dragging
+      || lingerSlider.dragging
+      || fadeSlider.dragging
+      || minFontSlider.dragging
+      || minBezelSlider.dragging
+      || minRadiusSlider.dragging
+
+    onOpenChanged: {
+      if (open && root.isPrimaryHost && !root.casting && !checkProc.running) {
+        checkProc.running = true
+      }
+    }
+
+    Flickable {
+      id: bodyScroll
+      anchors.fill: parent
+      contentWidth: width
+      contentHeight: popupColumn.implicitHeight
+      clip: true
+      boundsBehavior: Flickable.StopAtBounds
+      flickableDirection: Flickable.VerticalFlick
+      interactive: contentHeight > height && !popup.anySliderDragging
+      ScrollBar.vertical: ScrollBar {
+        policy: bodyScroll.contentHeight > bodyScroll.height ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff
+      }
+
+      Column {
+        id: popupColumn
+        width: bodyScroll.width
+        spacing: Commons.Style.space(6)
+
+        // Header + capture toggle
+        Row {
+          id: popupHeader
+          width: parent.width
+          spacing: Commons.Style.space(10)
+
+          Text {
+            id: headerIcon
+            textFormat: Text.PlainText
+            anchors.verticalCenter: parent.verticalCenter
+            text: root.effectivePaused && root.casting ? "󰳌" : "󰘳"
+            color: root.casting && !root.effectivePaused ? root.panelAccentColor : root.panelTextColor
+            font.family: root.panelFontFamily
+            font.pixelSize: Commons.Style.font.iconLarge
+          }
+
+          Column {
+            width: parent.width - Commons.Style.space(10) * 2 - headerIcon.width - castSwitch.implicitWidth
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Commons.Style.space(2)
+
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("plugin.name")
+              color: root.panelTextColor
+              font.family: root.panelFontFamily
+              font.pixelSize: Commons.Style.font.subtitle
+              font.bold: true
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              elide: Text.ElideRight
+              text: root.sessionLocked
+                ? strings.t("popup.subtitle.locked")
+                : (root.sensitiveFocused && root.casting
+                  ? strings.t("popup.subtitle.paused")
+                  : (root.browserPrivacyActive && root.casting
+                    ? strings.t("popup.subtitle.browser")
+                    : (root.casting ? strings.t("popup.subtitle.on") : strings.t("popup.subtitle.off"))))
+              color: root.sensitiveFocused && root.casting ? root.panelUrgentColor : root.panelMutedColor
+              font.family: root.panelFontFamily
+              font.pixelSize: Commons.Style.font.caption
+            }
+          }
+
+          ToggleSwitch {
+            id: castSwitch
+            anchors.verticalCenter: parent.verticalCenter
+            checked: root.casting
+            foreground: root.panelTextColor
+            accent: root.panelAccentColor
+            onToggled: root.toggleCasting()
+          }
+        }
+
+        // Permission / Relogin guidance banner
+        BorderSurface {
+          id: permBanner
+          visible: root.permissionDenied
+          width: parent.width
+          radius: Commons.Style.cornerRadius
+          padding: Commons.Style.space(10)
+          color: Commons.Util.alpha(root.panelUrgentColor, 0.12)
+          borderSpec: Commons.Border.flat(Commons.Util.alpha(root.panelUrgentColor, 0.55), Math.max(1, Commons.Style.space(1)))
+          implicitHeight: permCol.implicitHeight + Commons.Style.space(20)
+
+          Column {
+            id: permCol
+            width: parent.width - Commons.Style.space(20)
+            anchors.centerIn: parent
+            spacing: Commons.Style.space(6)
+
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              wrapMode: Text.WordWrap
+              text: root.reloginRequired ? strings.t("popup.perm.relogin.title") : strings.t("popup.perm.title")
+              color: root.panelUrgentColor
+              font.family: root.panelFontFamily
+              font.pixelSize: Commons.Style.font.bodySmall
+              font.bold: true
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              wrapMode: Text.WordWrap
+              text: root.reloginRequired ? strings.t("popup.perm.relogin.body") : strings.t("popup.perm.body")
+              color: root.panelTextColor
+              font.family: root.panelFontFamily
+              font.pixelSize: Commons.Style.font.caption
+            }
+
+            Text {
+              visible: !root.reloginRequired
+              textFormat: Text.PlainText
+              width: parent.width
+              wrapMode: Text.WrapAnywhere
+              text: root.groupCommand
+              color: root.panelAccentColor
+              font.family: root.panelFontFamily
+              font.pixelSize: Commons.Style.font.caption
+              font.bold: true
+            }
+
+            Row {
+              spacing: Commons.Style.space(8)
+              Button {
+                visible: !root.reloginRequired
+                text: root.copiedCommand ? strings.t("popup.perm.copied") : strings.t("popup.perm.copy")
+                bordered: true
+                foreground: root.panelTextColor
+                accent: root.panelAccentColor
+                fontFamily: root.panelFontFamily
+                fontSize: Commons.Style.font.caption
+                onClicked: root.copyGroupCommand()
+              }
+              Button {
+                text: checkProc.running ? strings.t("popup.perm.rechecking") : strings.t("popup.perm.recheck")
+                bordered: true
+                foreground: root.panelTextColor
+                accent: root.panelAccentColor
+                fontFamily: root.panelFontFamily
+                fontSize: Commons.Style.font.caption
+                onClicked: root.recheckPermissions()
+              }
+            }
+          }
+        }
+
+        // KeyCastr Preferences-style tabs: Display vs General
+        OptionStrip {
+          id: tabBar
+          width: parent.width
+          foreground: root.panelTextColor
+          accent: root.panelAccentColor
+          fontFamily: root.panelFontFamily
+          value: root.activeTab
+          options: [
+            { value: "display", label: strings.t("popup.tab.display") },
+            { value: "general", label: strings.t("popup.tab.general") }
+          ]
+          onChosen: function(val) {
+            root.activeTab = val === "general" ? "general" : "display"
+            bodyScroll.contentY = 0
+          }
+        }
+
+        PanelSeparator { width: parent.width }
+
+        // TAB 1: DISPLAY (Visualizer, Mouse Events, Mode, Timing & Colors)
+        Column {
+          visible: root.activeTab === "display"
+          width: parent.width
+          spacing: Commons.Style.space(6)
+
+          // Selected Visualizer (Default / Svelte / Minimal)
+          Column {
+            width: parent.width
+            spacing: Commons.Style.space(3)
+
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("popup.section.visualizer")
+              color: root.panelMutedColor
+              font.family: root.panelFontFamily
+              font.pixelSize: Commons.Style.font.caption
+            }
+
+            OptionStrip {
+              width: parent.width
+              foreground: root.panelTextColor
+              accent: root.panelAccentColor
+              fontFamily: root.panelFontFamily
+              value: root.visualizer
+              options: [
+                { value: "default", label: strings.t("popup.vis.default") },
+                { value: "svelte", label: strings.t("popup.vis.svelte") },
+                { value: "minimal", label: strings.t("popup.vis.minimal") }
+              ]
+              onChosen: function(val) {
+                root.visualizer = Model.normalizeVisualizer(val)
+                root.saveState()
+              }
+            }
+          }
+
+          // Display Mouse Events (2x2 clean grid matching KeyCastr options)
+          Column {
+            width: parent.width
+            spacing: Commons.Style.space(3)
+
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("popup.section.mouse")
+              color: root.panelMutedColor
+              font.family: root.panelFontFamily
+              font.pixelSize: Commons.Style.font.caption
+            }
+
+            Grid {
+              width: parent.width
+              columns: 2
+              columnSpacing: Commons.Style.space(6)
+              rowSpacing: Commons.Style.space(5)
+
+              Repeater {
+                model: [
+                  { value: "none", label: strings.t("popup.mouse.none") },
+                  { value: "pointer", label: strings.t("popup.mouse.pointer") },
+                  { value: "visualizer", label: strings.t("popup.mouse.visualizer") },
+                  { value: "both", label: strings.t("popup.mouse.both") }
+                ]
+                delegate: Button {
+                  id: mouseBtn
+                  required property var modelData
+                  required property int index
+                  width: Model.slotWidth(popupColumn.width, Commons.Style.space(6), 2, mouseBtn.index % 2)
+                  text: mouseBtn.modelData.label
+                  selected: root.mouseMode === mouseBtn.modelData.value
+                  bordered: true
+                  foreground: root.panelTextColor
+                  accent: root.panelAccentColor
+                  fontFamily: root.panelFontFamily
+                  fontSize: Commons.Style.font.caption
+                  horizontalPadding: Commons.Style.space(6)
+                  verticalPadding: Commons.Style.space(4)
+                  onClicked: {
+                    root.mouseMode = Model.normalizeMouseMode(mouseBtn.modelData.value)
+                    root.saveState()
+                  }
+                }
+              }
+            }
+          }
+
+          // DEFAULT MODE CONTROLS
+          Column {
+            visible: root.visualizer === "default"
+            width: parent.width
+            spacing: Commons.Style.space(5)
+
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("popup.section.mode")
+              color: root.panelMutedColor
+              font.family: root.panelFontFamily
+              font.pixelSize: Commons.Style.font.caption
+            }
+
+            OptionStrip {
+              width: parent.width
+              foreground: root.panelTextColor
+              accent: root.panelAccentColor
+              fontFamily: root.panelFontFamily
+              value: root.displayMode
+              options: [
+                { value: "command", label: strings.t("popup.mode.command") },
+                { value: "modified", label: strings.t("popup.mode.modified") },
+                { value: "all", label: strings.t("popup.mode.all") }
+              ]
+              onChosen: function(val) {
+                root.displayMode = Model.normalizeDisplayMode(val)
+                root.saveState()
+              }
+            }
+
+            Row {
+              visible: root.displayMode === "all"
+              width: parent.width
+              spacing: Commons.Style.space(8)
+
+              Text {
+                textFormat: Text.PlainText
+                width: parent.width - applyModsSwitch.implicitWidth - Commons.Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                text: strings.t("popup.toggle.applymods")
+                color: root.panelTextColor
+                font.family: root.panelFontFamily
+                font.pixelSize: Commons.Style.font.caption
+              }
+
+              ToggleSwitch {
+                id: applyModsSwitch
+                anchors.verticalCenter: parent.verticalCenter
+                trackHeight: Math.max(18, Math.round(Commons.Style.spacing.controlHeight * 0.48))
+                checked: root.applyModifiers
+                foreground: root.panelTextColor
+                accent: root.panelAccentColor
+                onToggled: {
+                  root.applyModifiers = !root.applyModifiers
+                  root.saveState()
+                }
+              }
+            }
+          }
+
+          // SVELTE-SPECIFIC CONTROL
+          Row {
+            visible: root.visualizer === "svelte"
+            width: parent.width
+            spacing: Commons.Style.space(8)
+
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width - svelteAllSwitch.implicitWidth - Commons.Style.space(8)
+              anchors.verticalCenter: parent.verticalCenter
+              text: strings.t("popup.toggle.svelteall")
+              color: root.panelTextColor
+              font.family: root.panelFontFamily
+              font.pixelSize: Commons.Style.font.caption
+            }
+
+            ToggleSwitch {
+              id: svelteAllSwitch
+              anchors.verticalCenter: parent.verticalCenter
+              trackHeight: Math.max(18, Math.round(Commons.Style.spacing.controlHeight * 0.48))
+              checked: root.svelteDisplayAll
+              foreground: root.panelTextColor
+              accent: root.panelAccentColor
+              onToggled: {
+                root.svelteDisplayAll = !root.svelteDisplayAll
+                root.saveState()
+              }
+            }
+          }
+
+          // DEFAULT & SVELTE SLIDERS (Font, Line Break, Linger, Fade)
+          Column {
+            visible: root.visualizer !== "minimal"
+            width: parent.width
+            spacing: Commons.Style.space(5)
+
+            Row {
+              width: parent.width
+              spacing: Commons.Style.space(12)
+
+              Column {
+                width: root.visualizer === "default" ? (parent.width - Commons.Style.space(12)) / 2 : parent.width
+                spacing: Commons.Style.space(2)
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: strings.t("popup.section.fontsize").arg(Commons.I18n.formatNumber(root.fontSize))
+                  color: root.panelMutedColor
+                  font.family: root.panelFontFamily
+                  font.pixelSize: Commons.Style.font.caption
+                }
+
+                PanelSlider {
+                  id: fontSlider
+                  width: parent.width
+                  bar: root.bar
+                  minimum: 12
+                  maximum: 48
+                  step: 2
+                  integer: true
+                  value: root.fontSize
+                  fillColor: root.panelAccentColor
+                  knobColor: root.panelAccentColor
+                  onMoved: function(v) { root.fontSize = Math.round(v / 2) * 2 }
+                  onReleased: function(v) {
+                    root.fontSize = Math.round(v / 2) * 2
+                    root.saveState()
+                  }
+                }
+              }
+
+              Column {
+                visible: root.visualizer === "default"
+                width: (parent.width - Commons.Style.space(12)) / 2
+                spacing: Commons.Style.space(2)
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: strings.t("popup.section.linebreak").arg(Commons.I18n.formatNumber(root.lineBreakDelayMs / 1000, 1))
+                  color: root.panelMutedColor
+                  font.family: root.panelFontFamily
+                  font.pixelSize: Commons.Style.font.caption
+                }
+
+                PanelSlider {
+                  id: lineBreakSlider
+                  width: parent.width
+                  bar: root.bar
+                  minimum: 100
+                  maximum: 1500
+                  step: 100
+                  value: root.lineBreakDelayMs
+                  fillColor: root.panelAccentColor
+                  knobColor: root.panelAccentColor
+                  onMoved: function(v) { root.lineBreakDelayMs = Math.round(v / 100) * 100 }
+                  onReleased: function(v) {
+                    root.lineBreakDelayMs = Math.round(v / 100) * 100
+                    root.saveState()
+                  }
+                }
+              }
+            }
+
+            Row {
+              width: parent.width
+              spacing: Commons.Style.space(12)
+
+              Column {
+                width: (parent.width - Commons.Style.space(12)) / 2
+                spacing: Commons.Style.space(2)
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: strings.t("popup.section.linger").arg(Commons.I18n.formatNumber(root.lingerMs / 1000, 1))
+                  color: root.panelMutedColor
+                  font.family: root.panelFontFamily
+                  font.pixelSize: Commons.Style.font.caption
+                }
+
+                PanelSlider {
+                  id: lingerSlider
+                  width: parent.width
+                  bar: root.bar
+                  minimum: 200
+                  maximum: 5000
+                  step: 100
+                  value: root.lingerMs
+                  fillColor: root.panelAccentColor
+                  knobColor: root.panelAccentColor
+                  onMoved: function(v) { root.lingerMs = Math.round(v / 100) * 100 }
+                  onReleased: function(v) {
+                    root.lingerMs = Math.round(v / 100) * 100
+                    root.saveState()
+                  }
+                }
+              }
+
+              Column {
+                width: (parent.width - Commons.Style.space(12)) / 2
+                spacing: Commons.Style.space(2)
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: strings.t("popup.section.fade").arg(Commons.I18n.formatNumber(root.fadeMs / 1000, 2))
+                  color: root.panelMutedColor
+                  font.family: root.panelFontFamily
+                  font.pixelSize: Commons.Style.font.caption
+                }
+
+                PanelSlider {
+                  id: fadeSlider
+                  width: parent.width
+                  bar: root.bar
+                  minimum: 0
+                  maximum: 1000
+                  step: 50
+                  value: root.fadeMs
+                  fillColor: root.panelAccentColor
+                  knobColor: root.panelAccentColor
+                  onMoved: function(v) { root.fadeMs = Math.round(v / 50) * 50 }
+                  onReleased: function(v) {
+                    root.fadeMs = Math.round(v / 50) * 50
+                    root.saveState()
+                  }
+                }
+              }
+            }
+          }
+
+          // MINIMAL-SPECIFIC CONTROLS
+          Column {
+            visible: root.visualizer === "minimal"
+            width: parent.width
+            spacing: Commons.Style.space(5)
+
+            Column {
+              width: parent.width
+              spacing: Commons.Style.space(3)
+
+              Text {
+                textFormat: Text.PlainText
+                text: strings.t("popup.minimal.keys")
+                color: root.panelMutedColor
+                font.family: root.panelFontFamily
+                font.pixelSize: Commons.Style.font.caption
+              }
+
+              Row {
+                width: parent.width
+                spacing: Commons.Style.space(6)
+
+                Repeater {
+                  model: [
+                    { key: "mods", label: strings.t("popup.minimal.mods"), active: root.minimalDisplayModifiers },
+                    { key: "special", label: strings.t("popup.minimal.special"), active: root.minimalDisplaySpecial },
+                    { key: "all", label: strings.t("popup.minimal.all"), active: root.minimalDisplayAll }
+                  ]
+                  delegate: Button {
+                    id: minKeyBtn
+                    required property var modelData
+                    required property int index
+                    width: Model.slotWidth(popupColumn.width, Commons.Style.space(6), 3, minKeyBtn.index)
+                    text: minKeyBtn.modelData.label
+                    selected: minKeyBtn.modelData.active
+                    bordered: true
+                    foreground: root.panelTextColor
+                    accent: root.panelAccentColor
+                    fontFamily: root.panelFontFamily
+                    fontSize: Commons.Style.font.caption
+                    horizontalPadding: Commons.Style.space(4)
+                    verticalPadding: Commons.Style.space(4)
+                    onClicked: {
+                      if (minKeyBtn.modelData.key === "mods") root.minimalDisplayModifiers = !root.minimalDisplayModifiers
+                      else if (minKeyBtn.modelData.key === "special") root.minimalDisplaySpecial = !root.minimalDisplaySpecial
+                      else root.minimalDisplayAll = !root.minimalDisplayAll
+                      root.saveState()
+                    }
+                  }
+                }
+              }
+            }
+
+            Row {
+              width: parent.width
+              spacing: Commons.Style.space(12)
+
+              Column {
+                width: (parent.width - Commons.Style.space(12)) / 2
+                spacing: Commons.Style.space(2)
+                Text {
+                  textFormat: Text.PlainText
+                  text: strings.t("popup.section.fontsize").arg(Commons.I18n.formatNumber(root.minimalFontSize))
+                  color: root.panelMutedColor
+                  font.family: root.panelFontFamily
+                  font.pixelSize: Commons.Style.font.caption
+                }
+                PanelSlider {
+                  id: minFontSlider
+                  width: parent.width
+                  bar: root.bar
+                  minimum: 20
+                  maximum: 136
+                  step: 2
+                  integer: true
+                  value: root.minimalFontSize
+                  fillColor: root.panelAccentColor
+                  knobColor: root.panelAccentColor
+                  onMoved: function(v) { root.setMinimalFontSize(v) }
+                  onReleased: function(v) {
+                    root.setMinimalFontSize(v)
+                    root.saveState()
+                  }
+                }
+              }
+
+              Column {
+                width: (parent.width - Commons.Style.space(12)) / 2
+                spacing: Commons.Style.space(2)
+                Text {
+                  textFormat: Text.PlainText
+                  text: strings.t("popup.minimal.bezelsize").arg(Commons.I18n.formatNumber(root.minimalBezelSize))
+                  color: root.panelMutedColor
+                  font.family: root.panelFontFamily
+                  font.pixelSize: Commons.Style.font.caption
+                }
+                PanelSlider {
+                  id: minBezelSlider
+                  width: parent.width
+                  bar: root.bar
+                  minimum: 48
+                  maximum: 160
+                  step: 2
+                  integer: true
+                  value: root.minimalBezelSize
+                  fillColor: root.panelAccentColor
+                  knobColor: root.panelAccentColor
+                  onMoved: function(v) { root.setMinimalBezelSize(v) }
+                  onReleased: function(v) {
+                    root.setMinimalBezelSize(v)
+                    root.saveState()
+                  }
+                }
+              }
+            }
+
+            Row {
+              width: parent.width
+              spacing: Commons.Style.space(12)
+
+              Column {
+                width: (parent.width - Commons.Style.space(12)) / 2
+                spacing: Commons.Style.space(2)
+                Text {
+                  textFormat: Text.PlainText
+                  text: strings.t("popup.minimal.radius").arg(Commons.I18n.formatNumber(root.minimalBorderRadius))
+                  color: root.panelMutedColor
+                  font.family: root.panelFontFamily
+                  font.pixelSize: Commons.Style.font.caption
+                }
+                PanelSlider {
+                  id: minRadiusSlider
+                  width: parent.width
+                  bar: root.bar
+                  minimum: 0
+                  maximum: 32
+                  step: 1
+                  integer: true
+                  value: root.minimalBorderRadius
+                  fillColor: root.panelAccentColor
+                  knobColor: root.panelAccentColor
+                  onMoved: function(v) { root.minimalBorderRadius = Math.round(v) }
+                  onReleased: function(v) {
+                    root.minimalBorderRadius = Math.round(v)
+                    root.saveState()
+                  }
+                }
+              }
+
+              Column {
+                width: (parent.width - Commons.Style.space(12)) / 2
+                spacing: Commons.Style.space(2)
+                Text {
+                  textFormat: Text.PlainText
+                  text: strings.t("popup.minimal.anchor")
+                  color: root.panelMutedColor
+                  font.family: root.panelFontFamily
+                  font.pixelSize: Commons.Style.font.caption
+                }
+                OptionStrip {
+                  width: parent.width
+                  foreground: root.panelTextColor
+                  accent: root.panelAccentColor
+                  fontFamily: root.panelFontFamily
+                  value: root.minimalAnchorRight ? "right" : "left"
+                  options: [
+                    { value: "left", label: strings.t("popup.minimal.left") },
+                    { value: "right", label: strings.t("popup.minimal.right") }
+                  ]
+                  onChosen: function(val) {
+                    root.minimalAnchorRight = val === "right"
+                    root.saveState()
+                  }
+                }
+              }
+            }
+          }
+
+          // Bezel Color & Text Color swatches
+          Column {
+            width: parent.width
+            spacing: Commons.Style.space(3)
+
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("popup.section.bezel")
+              color: root.panelMutedColor
+              font.family: root.panelFontFamily
+              font.pixelSize: Commons.Style.font.caption
+            }
+
+            Row {
+              width: parent.width
+              spacing: Commons.Style.space(5)
+
+              Repeater {
+                model: [
+                  { value: "theme", label: strings.t("popup.bezel.theme"), swatch: Commons.Color.background },
+                  { value: "dark", label: strings.t("popup.bezel.dark"), swatch: "#1a1c21" },
+                  { value: "black", label: strings.t("popup.bezel.black"), swatch: "#000000" },
+                  { value: "cyan", label: strings.t("popup.bezel.cyan"), swatch: "#1cdbe9" },
+                  { value: "accent", label: strings.t("popup.bezel.accent"), swatch: Commons.Color.accent }
+                ]
+                delegate: BorderSurface {
+                  id: bezelSwatchCard
+                  required property var modelData
+                  required property int index
+                  readonly property bool isSelected: root.bezelTheme === modelData.value
+                  radius: Commons.Style.cornerRadius
+                  color: isSelected
+                    ? Commons.Style.selectedFillFor(root.panelTextColor, root.panelAccentColor)
+                    : (bezelSwatchMouse.containsMouse
+                      ? Commons.Style.hoverFillFor(root.panelTextColor, root.panelAccentColor)
+                      : Commons.Style.normalFillFor(root.panelTextColor, root.panelAccentColor))
+                  borderSpec: Commons.Border.controlSpec(isSelected ? "focus" : "normal", root.panelTextColor, root.panelAccentColor)
+                  width: Model.slotWidth(popupColumn.width, Commons.Style.space(5), 5, bezelSwatchCard.index)
+                  implicitHeight: bezelSwatchRow.implicitHeight + Commons.Style.space(8)
+
+                  Row {
+                    id: bezelSwatchRow
+                    anchors.centerIn: parent
+                    spacing: Commons.Style.space(4)
+                    Rectangle {
+                      anchors.verticalCenter: parent.verticalCenter
+                      width: Commons.Style.space(8)
+                      height: Commons.Style.space(8)
+                      radius: width / 2
+                      color: bezelSwatchCard.modelData.swatch
+                      border.width: 1
+                      border.color: Commons.Util.alpha(root.panelTextColor, 0.35)
+                    }
+                    Text {
+                      textFormat: Text.PlainText
+                      anchors.verticalCenter: parent.verticalCenter
+                      text: bezelSwatchCard.modelData.label
+                      color: root.panelTextColor
+                      font.family: root.panelFontFamily
+                      font.pixelSize: Commons.Style.font.caption
+                      font.bold: bezelSwatchCard.isSelected
+                    }
+                  }
+
+                  MouseArea {
+                    id: bezelSwatchMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                      root.bezelTheme = Model.normalizeBezelTheme(bezelSwatchCard.modelData.value)
+                      root.saveState()
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          Column {
+            width: parent.width
+            spacing: Commons.Style.space(3)
+
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("popup.section.textcolor")
+              color: root.panelMutedColor
+              font.family: root.panelFontFamily
+              font.pixelSize: Commons.Style.font.caption
+            }
+
+            OptionStrip {
+              width: parent.width
+              foreground: root.panelTextColor
+              accent: root.panelAccentColor
+              fontFamily: root.panelFontFamily
+              value: root.textTheme
+              options: [
+                { value: "auto", label: strings.t("popup.text.auto") },
+                { value: "white", label: strings.t("popup.text.white") },
+                { value: "accent", label: strings.t("popup.text.accent") },
+                { value: "dark", label: strings.t("popup.text.dark") }
+              ]
+              onChosen: function(val) {
+                root.textTheme = Model.normalizeTextTheme(val)
+                root.saveState()
+              }
+            }
+          }
+        }
+
+        // TAB 2: GENERAL (Screen Placement, Rows, Modifier Style, Privacy & Shortcut)
+        Column {
+          visible: root.activeTab === "general"
+          width: parent.width
+          spacing: Commons.Style.space(6)
+
+          Column {
+            width: parent.width
+            spacing: Commons.Style.space(3)
+
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("popup.section.corner")
+              color: root.panelMutedColor
+              font.family: root.panelFontFamily
+              font.pixelSize: Commons.Style.font.caption
+            }
+
+            OptionStrip {
+              width: parent.width
+              foreground: root.panelTextColor
+              accent: root.panelAccentColor
+              fontFamily: root.panelFontFamily
+              value: root.corner
+              options: [
+                { value: "top-left", label: strings.t("popup.corner.tl") },
+                { value: "top-right", label: strings.t("popup.corner.tr") }
+              ]
+              onChosen: function(val) {
+                root.corner = val
+                root.saveState()
+              }
+            }
+
+            OptionStrip {
+              width: parent.width
+              foreground: root.panelTextColor
+              accent: root.panelAccentColor
+              fontFamily: root.panelFontFamily
+              value: root.corner
+              options: [
+                { value: "bottom-left", label: strings.t("popup.corner.bl") },
+                { value: "bottom-center", label: strings.t("popup.corner.bc") },
+                { value: "bottom-right", label: strings.t("popup.corner.br") }
+              ]
+              onChosen: function(val) {
+                root.corner = val
+                root.saveState()
+              }
+            }
+          }
+
+          Column {
+            visible: root.visualizer === "default"
+            width: parent.width
+            spacing: Commons.Style.space(2)
+
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("popup.section.rows").arg(Commons.I18n.formatNumber(root.maxRows))
+              color: root.panelMutedColor
+              font.family: root.panelFontFamily
+              font.pixelSize: Commons.Style.font.caption
+            }
+
+            PanelSlider {
+              id: rowsSlider
+              width: parent.width
+              bar: root.bar
+              minimum: 1
+              maximum: 8
+              step: 1
+              integer: true
+              value: root.maxRows
+              fillColor: root.panelAccentColor
+              knobColor: root.panelAccentColor
+              onMoved: function(v) { root.maxRows = Math.round(v) }
+              onReleased: function(v) {
+                root.maxRows = Math.round(v)
+                root.saveState()
+              }
+            }
+          }
+
+          Column {
+            width: parent.width
+            spacing: Commons.Style.space(3)
+
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("popup.section.style")
+              color: root.panelMutedColor
+              font.family: root.panelFontFamily
+              font.pixelSize: Commons.Style.font.caption
+            }
+
+            OptionStrip {
+              width: parent.width
+              foreground: root.panelTextColor
+              accent: root.panelAccentColor
+              fontFamily: root.panelFontFamily
+              value: root.symbolStyle
+              options: [
+                { value: "symbols", label: strings.t("popup.style.symbols") },
+                { value: "text", label: strings.t("popup.style.text") }
+              ]
+              onChosen: function(val) {
+                root.symbolStyle = Model.normalizeSymbolStyle(val)
+                root.saveState()
+              }
+            }
+          }
+
+          Repeater {
+            model: [
+              { id: "sensitive", label: strings.t("popup.toggle.privacy"), checked: root.autoPauseSensitive },
+              { id: "browser", label: strings.t("popup.toggle.browsercmd"), checked: root.browserCommandOnly }
+            ]
+            delegate: Row {
+              id: privRow
+              required property var modelData
+              width: popupColumn.width
+              spacing: Commons.Style.space(8)
+
+              Text {
+                textFormat: Text.PlainText
+                width: privRow.width - privSwitch.implicitWidth - Commons.Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                text: privRow.modelData.label
+                color: root.panelTextColor
+                font.family: root.panelFontFamily
+                font.pixelSize: Commons.Style.font.caption
+              }
+
+              ToggleSwitch {
+                id: privSwitch
+                anchors.verticalCenter: parent.verticalCenter
+                trackHeight: Math.max(18, Math.round(Commons.Style.spacing.controlHeight * 0.48))
+                checked: privRow.modelData.checked
+                foreground: root.panelTextColor
+                accent: root.panelAccentColor
+                onToggled: {
+                  if (privRow.modelData.id === "sensitive") root.autoPauseSensitive = !root.autoPauseSensitive
+                  else root.browserCommandOnly = !root.browserCommandOnly
+                  root.saveState()
+                }
+              }
+            }
+          }
+
+          Column {
+            width: parent.width
+            spacing: Commons.Style.space(4)
+
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("popup.section.shortcut")
+              color: root.panelMutedColor
+              font.family: root.panelFontFamily
+              font.pixelSize: Commons.Style.font.caption
+            }
+
+            Row {
+              width: parent.width
+              spacing: Commons.Style.space(6)
+
+              BorderSurface {
+                width: parent.width - copyIpcBtn.implicitWidth - Commons.Style.space(6)
+                height: copyIpcBtn.implicitHeight
+                radius: Commons.Style.cornerRadius
+                color: Commons.Style.normalFillFor(root.panelTextColor, root.panelAccentColor)
+                borderSpec: Commons.Border.controlSpec("normal", root.panelTextColor, root.panelAccentColor)
+
+                Text {
+                  textFormat: Text.PlainText
+                  anchors.fill: parent
+                  anchors.leftMargin: Commons.Style.space(8)
+                  anchors.rightMargin: Commons.Style.space(8)
+                  verticalAlignment: Text.AlignVCenter
+                  elide: Text.ElideMiddle
+                  text: root.ipcToggleCommand
+                  color: root.panelMutedColor
+                  font.family: root.panelFontFamily
+                  font.pixelSize: Commons.Style.font.caption
+                }
+              }
+
+              Button {
+                id: copyIpcBtn
+                text: root.copiedIpc ? strings.t("popup.shortcut.copied") : strings.t("popup.shortcut.copy")
+                bordered: true
+                foreground: root.panelTextColor
+                accent: root.panelAccentColor
+                fontFamily: root.panelFontFamily
+                fontSize: Commons.Style.font.caption
+                horizontalPadding: Commons.Style.space(8)
+                verticalPadding: Commons.Style.space(4)
+                onClicked: root.copyIpcCommand()
+              }
+            }
+          }
+        }
+
+        PanelSeparator { width: parent.width }
+
+        // Footer actions
+        Row {
+          id: popupFooter
+          width: parent.width
+          spacing: Commons.Style.space(6)
+
+          Repeater {
+            model: [
+              { id: "test", label: strings.t("popup.action.test") },
+              { id: "clear", label: strings.t("popup.action.clear") },
+              { id: "reset", label: strings.t("popup.action.reset") }
+            ]
+            delegate: Button {
+              id: footerBtn
+              required property var modelData
+              required property int index
+              width: Model.slotWidth(popupColumn.width, Commons.Style.space(6), 3, footerBtn.index)
+              text: footerBtn.modelData.label
+              bordered: true
+              foreground: root.panelTextColor
+              accent: root.panelAccentColor
+              fontFamily: root.panelFontFamily
+              fontSize: Commons.Style.font.caption
+              horizontalPadding: Commons.Style.space(6)
+              verticalPadding: Commons.Style.space(4)
+              onClicked: {
+                if (footerBtn.modelData.id === "test") root.fireTestPill()
+                else if (footerBtn.modelData.id === "clear") root.clearPills()
+                else root.resetDefaults()
+              }
+            }
+          }
+        }
+
+        Text {
+          id: statusLine
+          visible: root.deviceCount > 0 && !root.permissionDenied
+          textFormat: Text.PlainText
+          width: parent.width
+          elide: Text.ElideRight
+          text: strings.tn("popup.status.devices", root.deviceCount).arg(Commons.I18n.formatNumber(root.deviceCount))
+            + " · " + strings.t("popup.status.layout").arg(root.activeLayout)
+          color: root.panelMutedColor
+          font.family: root.panelFontFamily
+          font.pixelSize: Commons.Style.font.caption
+        }
+      }
+    }
+  }
+}
