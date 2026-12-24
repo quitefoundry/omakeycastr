@@ -1018,10 +1018,11 @@ def stop_helper(helper_proc: subprocess.Popen | None) -> None:
 def main() -> int:
     args = sys.argv[1:]
     check_only = "--check" in args
-    enable_mouse = "--no-mouse" not in args
+    hyprland_bus = "--hyprland-bus" in args
+    enable_mouse = (not hyprland_bus) and ("--no-mouse" not in args)
     enable_cursor = enable_mouse and ("--no-cursor" not in args)
-    allow_pkexec = "--allow-pkexec" in args
-    control_stdin = "--control-stdin" in args
+    allow_pkexec = (not hyprland_bus) and ("--allow-pkexec" in args)
+    control_stdin = hyprland_bus or ("--control-stdin" in args)
     host_paused = "--start-paused" in args
 
     try:
@@ -1032,49 +1033,58 @@ def main() -> int:
 
     devices: dict[str, dict] = {}
     probed_paths: set[str] = set()
-    devices, perm_denied, total_nodes = probe_devices(
-        evdev, devices, probed_paths=probed_paths, include_mouse=enable_mouse
-    )
-
+    perm_denied = 0
+    total_nodes = 0
     use_helper = False
     helper_proc: subprocess.Popen | None = None
     helper_devices: dict[int, dict] = {}
     helper_buf = bytearray()
+    helper_ok = (
+        verify_system_helper(SYSTEM_HELPER_PATH)
+        and verify_system_binary(SYSTEM_PYTHON_PATH)
+        and verify_system_binary(SYSTEM_PKEXEC_PATH)
+    )
 
-    if not devices and perm_denied > 0:
-        helper_ok = (
-            verify_system_helper(SYSTEM_HELPER_PATH)
-            and verify_system_binary(SYSTEM_PYTHON_PATH)
-            and verify_system_binary(SYSTEM_PKEXEC_PATH)
+    if not hyprland_bus:
+        devices, perm_denied, total_nodes = probe_devices(
+            evdev, devices, probed_paths=probed_paths, include_mouse=enable_mouse
         )
-        if not helper_ok:
+
+        if not devices and perm_denied > 0:
+            if not helper_ok:
+                emit({
+                    "type": "status",
+                    "ok": False,
+                    "reason": "helper_not_installed",
+                    "evdevAvailable": False,
+                    "helperInstalled": False,
+                    "detail": f"System-owned helper not installed or failed ownership verification: {SYSTEM_HELPER_PATH}",
+                    "nodes": total_nodes,
+                })
+                return 0 if check_only else 1
+            if check_only or not allow_pkexec:
+                emit({
+                    "type": "status",
+                    "ok": False,
+                    "reason": "pkexec_required",
+                    "evdevAvailable": False,
+                    "helperInstalled": True,
+                    "detail": "Session-scoped authorization (pkexec) will be requested for optional mouse/touch capture.",
+                    "nodes": total_nodes,
+                })
+                return 0 if check_only else 1
+            use_helper = True
+        elif not devices:
             emit({
                 "type": "status",
                 "ok": False,
-                "reason": "helper_not_installed",
-                "detail": f"System-owned helper not installed or failed ownership verification: {SYSTEM_HELPER_PATH}",
+                "reason": "no_devices",
+                "evdevAvailable": False,
+                "helperInstalled": helper_ok,
+                "detail": "No keyboard or mouse input devices found under /dev/input/event*.",
                 "nodes": total_nodes,
             })
             return 0 if check_only else 1
-        if check_only or not allow_pkexec:
-            emit({
-                "type": "status",
-                "ok": False,
-                "reason": "pkexec_required",
-                "detail": "Session-scoped authorization (pkexec) will be requested when you start casting.",
-                "nodes": total_nodes,
-            })
-            return 0 if check_only else 1
-        use_helper = True
-    elif not devices:
-        emit({
-            "type": "status",
-            "ok": False,
-            "reason": "no_devices",
-            "detail": "No keyboard or mouse input devices found under /dev/input/event*.",
-            "nodes": total_nodes,
-        })
-        return 0 if check_only else 1
 
     ctx, keymap, xkb_state, base_xkb_state, layout = build_xkb_state(xkb)
 
@@ -1085,6 +1095,8 @@ def main() -> int:
             "devices": len(devices),
             "layout": layout,
             "mode": "direct",
+            "evdevAvailable": True,
+            "helperInstalled": helper_ok,
         })
         close_direct_devices(devices, probed_paths)
         if base_xkb_state:
@@ -1097,7 +1109,17 @@ def main() -> int:
             xkb.xkb_context_unref(ctx)
         return 0
 
-    if not use_helper:
+    if hyprland_bus:
+        emit({
+            "type": "status",
+            "ok": True,
+            "devices": 1,
+            "layout": layout,
+            "mode": "hyprland-bus",
+            "evdevAvailable": False,
+            "helperInstalled": helper_ok,
+        })
+    elif not use_helper:
         if host_paused:
             close_direct_devices(devices, probed_paths)
         emit({
@@ -1106,6 +1128,8 @@ def main() -> int:
             "devices": len(devices),
             "layout": layout,
             "mode": "direct",
+            "evdevAvailable": True,
+            "helperInstalled": helper_ok,
         })
     else:
         helper_cmd = [SYSTEM_PKEXEC_PATH, SYSTEM_PYTHON_PATH, "-I", "-B", SYSTEM_HELPER_PATH]
@@ -1223,6 +1247,8 @@ def main() -> int:
             return
         host_paused = next_paused
         clear_input_state()
+        if hyprland_bus:
+            return
         if host_paused:
             if use_helper and helper_proc and helper_proc.stdin and not helper_proc.stdin.closed:
                 try:
@@ -1241,6 +1267,30 @@ def main() -> int:
                 probed_paths.clear()
                 probe_devices(evdev, devices, probed_paths=probed_paths, include_mouse=enable_mouse)
                 last_probe = time.monotonic()
+
+    bus_info = {"mouse": False, "touchpad": False, "touchscreen": False}
+
+    def reload_keymap() -> None:
+        nonlocal ctx, keymap, xkb_state, base_xkb_state, layout
+        new_ctx, new_km, new_st, new_bst, new_layout = build_xkb_state(xkb)
+        if new_ctx and new_km and new_st and new_bst:
+            if base_xkb_state:
+                xkb.xkb_state_unref(base_xkb_state)
+            if xkb_state:
+                xkb.xkb_state_unref(xkb_state)
+            if keymap:
+                xkb.xkb_keymap_unref(keymap)
+            if ctx:
+                xkb.xkb_context_unref(ctx)
+            ctx, keymap, xkb_state, base_xkb_state, layout = new_ctx, new_km, new_st, new_bst, new_layout
+            clear_input_state()
+            emit({
+                "type": "status",
+                "ok": True,
+                "devices": 1 if hyprland_bus else len(devices),
+                "layout": layout,
+                "mode": "hyprland-bus" if hyprland_bus else ("pkexec" if use_helper else "direct"),
+            })
 
     def process_event(info: dict, src_key: int, ev_type: int, code: int, value: int, now_mono: float) -> None:
         nonlocal sock_path, last_auth_check_mono, last_mods, enter_grace_until
@@ -1534,6 +1584,18 @@ def main() -> int:
                     set_host_paused(True)
                 elif cmd == "resume":
                     set_host_paused(False)
+                elif cmd == "reload_keymap":
+                    reload_keymap()
+                elif cmd.startswith("key ") and hyprland_bus and not host_paused:
+                    parts = cmd.split()
+                    if len(parts) >= 3:
+                        try:
+                            ev_code = int(parts[1])
+                            ev_val = int(parts[2])
+                        except ValueError:
+                            continue
+                        if 0 <= ev_code < 0x300 and ev_val in (0, 1, 2):
+                            process_event(bus_info, 1, EV_KEY, ev_code, ev_val, time.monotonic())
                 elif cmd in ("stop", "quit"):
                     running = False
                     return False
@@ -1546,7 +1608,7 @@ def main() -> int:
         while running:
             if start_ppid > 1 and os.getppid() != start_ppid:
                 break
-            fd_map = {} if (use_helper or host_paused) else {info["fd"]: info for info in devices.values()}
+            fd_map = {} if (hyprland_bus or use_helper or host_paused) else {info["fd"]: info for info in devices.values()}
             watch_fds = [stop_rfd]
             if ctrl_fd >= 0:
                 watch_fds.append(ctrl_fd)
@@ -1565,7 +1627,7 @@ def main() -> int:
             except (ValueError, OSError):
                 if not running:
                     break
-                if not use_helper and not host_paused:
+                if not hyprland_bus and not use_helper and not host_paused:
                     if prune_dead_fds(devices, probed_paths, held_mods):
                         next_mods = ordered_mods(held_mods)
                         if next_mods != last_mods:
@@ -1619,14 +1681,14 @@ def main() -> int:
             ):
                 last_boot_offset = cur_boot_offset
                 clear_input_state()
-                if not use_helper and not host_paused:
+                if not hyprland_bus and not use_helper and not host_paused:
                     probed_paths.clear()
                     devices, _, _ = probe_devices(
                         evdev, devices, probed_paths=probed_paths, include_mouse=enable_mouse
                     )
                 if not host_paused:
                     refresh_terminal_auth(force=True)
-                fd_map = {} if (use_helper or host_paused) else {info["fd"]: info for info in devices.values()}
+                fd_map = {} if (hyprland_bus or use_helper or host_paused) else {info["fd"]: info for info in devices.values()}
                 readable = [rfd for rfd in readable if rfd in fd_map]
             elif cur_boot_offset is not None:
                 last_boot_offset = cur_boot_offset
@@ -1634,7 +1696,7 @@ def main() -> int:
             if not readable and terminal_auth_paused and not host_paused:
                 refresh_terminal_auth(force=True)
 
-            if not use_helper and not host_paused:
+            if not hyprland_bus and not use_helper and not host_paused:
                 for rfd in readable:
                     info = fd_map.get(rfd)
                     if not info:
@@ -1675,7 +1737,7 @@ def main() -> int:
                             process_event(info, rfd, ev_type, code, value, now_mono)
 
             now = time.monotonic()
-            if running and not use_helper and not host_paused and now - last_probe >= 5.0:
+            if running and not hyprland_bus and not use_helper and not host_paused and now - last_probe >= 5.0:
                 last_probe = now
                 devices, _, _ = probe_devices(
                     evdev, devices, probed_paths=probed_paths, include_mouse=enable_mouse

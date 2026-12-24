@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.quitefoundry.omakeycastr",
   "name": "OmaKeyCastr",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "author": "quitefoundry",
   "license": "MIT",
   "description": "Keystroke, shortcut, and pointer visualizer for Omarchy with Default rising bezels, Svelte live-modifier bezel, Minimal keycap HUD, and pointer/touch ripples.",
@@ -20,7 +20,7 @@
     "defaultSection": "right",
     "defaults": {
       "visualizer": "default",
-      "mouseMode": "pointer",
+      "mouseMode": "none",
       "displayMode": "command",
       "applyModifiers": true,
       "svelteDisplayAll": false,
@@ -55,8 +55,8 @@
         "key": "mouseMode",
         "type": "string",
         "label": "Display Mouse Events",
-        "description": "none, pointer (cursor ring), visualizer (bezel glyph), or both.",
-        "defaultValue": "pointer"
+        "description": "none (default; zero-setup keyboard bus), pointer (cursor ring), visualizer (bezel glyph), or both.",
+        "defaultValue": "none"
       },
       {
         "key": "displayMode",

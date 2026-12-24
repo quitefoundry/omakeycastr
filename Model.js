@@ -166,7 +166,7 @@ function normalizeVisualizer(value) {
 function normalizeMouseMode(value) {
   var v = String(value || "")
   if (v === "none" || v === "pointer" || v === "visualizer" || v === "both") return v
-  return "pointer"
+  return "none"
 }
 
 function normalizeDisplayMode(value) {
@@ -205,7 +205,7 @@ function normalizeConfig(raw) {
   var modeRaw = src.displayMode !== undefined ? src.displayMode
     : (src.mode === "shortcuts" ? "command" : src.mode)
   var mouseRaw = src.mouseMode !== undefined ? src.mouseMode
-    : (src.showMouseClicks === false ? "none" : "pointer")
+    : (src.showMouseClicks === true ? "pointer" : "none")
   var minimalBezel = Math.round(clamp(src.minimalBezelSize, 48, 160, 80))
   var minimalFontMax = Math.floor(0.85 * minimalBezel)
   var minimalFont = Math.round(clamp(src.minimalFontSize, 20, Math.max(20, minimalFontMax), Math.min(58, minimalFontMax)))

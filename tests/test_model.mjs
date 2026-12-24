@@ -52,6 +52,43 @@ assert kr._is_root_immutable_chain("/tmp/nonexistent_helper.py") is False
   assert.equal(pyRes[3], "Fn");
   assert.equal(pyRes[4], "Airplane");
 
+  // Unprivileged --hyprland-bus mode smoke test (no /dev/input/event* fds, chord + pause drop + clean stop)
+  const busOut = execFileSync("python3", [
+    "-B",
+    "-c",
+    `import json, os, select, subprocess, time
+p = subprocess.Popen(["python3", "-B", ${JSON.stringify(readerPy)}, "--hyprland-bus"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+try:
+    def read_lines(t=0.35):
+        out, buf, t0 = [], "", time.monotonic()
+        fd = p.stdout.fileno()
+        while time.monotonic() - t0 < t:
+            r, _, _ = select.select([fd], [], [], 0.05)
+            if not r: continue
+            c = os.read(fd, 4096).decode("utf-8", errors="replace")
+            if not c: break
+            buf += c
+            while "\\n" in buf:
+                line, buf = buf.split("\\n", 1)
+                if line.strip(): out.append(json.loads(line))
+        return out
+    init = read_lines(0.4)
+    assert init and init[0]["mode"] == "hyprland-bus" and init[0]["ok"] is True
+    for cmd in ("key 125 1\\n", "key 46 1\\n", "key 46 0\\n", "key 125 0\\n"):
+        p.stdin.write(cmd); p.stdin.flush()
+    evs = [e for e in read_lines(0.3) if e.get("type") == "key" and e.get("key") in ("C", "c")]
+    assert evs and evs[0]["mods"] == ["super"]
+    p.stdin.write("pause\\n"); p.stdin.write("key 30 1\\n"); p.stdin.write("key 30 0\\n"); p.stdin.flush()
+    assert not [e for e in read_lines(0.2) if e.get("type") == "key"]
+    p.stdin.write("stop\\n"); p.stdin.flush()
+    assert p.wait(timeout=1.5) == 0
+    print("HYPRBUS_OK")
+finally:
+    if p.poll() is None: p.kill()
+`,
+  ], { encoding: "utf8" }).trim();
+  assert.equal(busOut, "HYPRBUS_OK");
+
   const rPrt = Model.pushEvent([], { type: "key", key: "Print", mods: ["super"], special: true, printable: false }, cfgSymbols, 1000, 1);
   assert.equal(rPrt.pills[0].text, "⌘PrtSc");
 
@@ -255,6 +292,10 @@ assert kr._is_root_immutable_chain("/tmp/nonexistent_helper.py") is False
 
   const defCfg = Model.normalizeConfig({});
   assert.equal(defCfg.browserCommandOnly, true);
+  assert.equal(defCfg.mouseMode, "none");
+  assert.equal(defCfg.displayMode, "command");
+  assert.equal(defCfg.svelteDisplayAll, false);
+  assert.equal(defCfg.minimalDisplayAll, false);
 
   const rawAll = Model.normalizeConfig({
     visualizer: "default",

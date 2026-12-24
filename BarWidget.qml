@@ -23,9 +23,19 @@ BarWidget {
   property bool authRequired: false
   property bool authCancelled: false
   property bool helperMissing: false
+  property bool helperInstalled: false
+  property bool directEvdevAvailable: false
+  property bool luaBusSupported: true
+  property bool luaSubRegistered: false
+  property bool helperOptInActive: false
   property bool userInitiatedCasting: false
   property bool sessionAllowPkexec: false
   property bool sessionStartPaused: false
+  property string readerMode: ""
+  property string pendingLua: ""
+  property string lastLuaSig: ""
+  property real lastLuaStamp: -1
+  property real lastLuaAt: 0
   property string statusError: ""
   property int deviceCount: 0
   property string activeLayout: "us"
@@ -34,7 +44,7 @@ BarWidget {
   property string activeTab: "display"
 
   property string visualizer: Model.normalizeVisualizer(setting("visualizer", "default"))
-  property string mouseMode: Model.normalizeMouseMode(setting("mouseMode", "pointer"))
+  property string mouseMode: Model.normalizeMouseMode(setting("mouseMode", "none"))
   property string displayMode: Model.normalizeDisplayMode(setting("displayMode", "command"))
   property bool applyModifiers: setting("applyModifiers", true) !== false
   property bool svelteDisplayAll: setting("svelteDisplayAll", false) === true
@@ -85,11 +95,28 @@ BarWidget {
   readonly property string stateDirPath: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/omarchy"
   readonly property string stateFilePath: stateDirPath + "/omakeycastr.json"
   readonly property string ipcToggleCommand: "omarchy-shell io.github.quitefoundry.omakeycastr toggle"
-  readonly property bool wantReader: root.primarySettled && root.casting && !root.sessionLocked && !root.authCancelled && !root.helperMissing
-  readonly property bool shouldRunReader: wantReader && !root.readerCommandRestarting && !root.readerRetryCooldown
   readonly property bool readerWantMouse: root.mouseMode !== "none"
   readonly property bool readerWantCursor: root.mouseMode === "pointer" || root.mouseMode === "both"
+  readonly property bool useEvdevBackend: (root.readerWantMouse && (root.directEvdevAvailable || (root.helperInstalled && root.helperOptInActive)))
+    || (!root.luaBusSupported && (root.directEvdevAvailable || (root.helperInstalled && root.helperOptInActive)))
+  readonly property bool useHyprlandBus: root.luaBusSupported && !root.useEvdevBackend
+  readonly property bool wantLuaSub: root.primarySettled && root.casting && !root.effectivePaused && root.useHyprlandBus && !root.authCancelled
+  readonly property bool mouseNeedsOptionalHelper: root.readerWantMouse && root.useHyprlandBus && !root.directEvdevAvailable
+  readonly property string luaEventName: "omakeycastr"
+  readonly property string luaRegisterExpr:
+    'if OMAKEYCASTR_SUB then OMAKEYCASTR_SUB:remove() OMAKEYCASTR_SUB = nil end '
+    + 'OMAKEYCASTR_SUB = hl.on("input.keyboard.key", function(kc, t, state) '
+    + 'hl.dispatch(hl.dsp.event("omakeycastr," .. tostring(kc) .. "," .. tostring(state) .. "," .. tostring(t))) end)'
+  readonly property string luaUnregisterExpr:
+    'if OMAKEYCASTR_SUB then OMAKEYCASTR_SUB:remove() OMAKEYCASTR_SUB = nil end'
+  readonly property bool wantReader: root.primarySettled && root.casting && !root.sessionLocked && !root.authCancelled && (root.useHyprlandBus || !root.helperMissing)
+  readonly property bool shouldRunReader: wantReader && !root.readerCommandRestarting && !root.readerRetryCooldown
   readonly property var readerCommand: {
+    if (root.useHyprlandBus) {
+      const busCmd = ["python3", root.readerPath, "--hyprland-bus"]
+      if (root.sessionStartPaused) busCmd.push("--start-paused")
+      return busCmd
+    }
     const cmd = ["python3", root.readerPath, "--control-stdin"]
     if (root.sessionAllowPkexec) cmd.push("--allow-pkexec")
     if (root.sessionStartPaused) cmd.push("--start-paused")
@@ -234,6 +261,48 @@ BarWidget {
     if (root.minimalFontSize > maxFont) root.minimalFontSize = maxFont
   }
 
+  function applyLua(luaExpr) {
+    if (!root.isPrimaryHost) return
+    if (hyprReplProc.running) {
+      root.pendingLua = luaExpr
+      return
+    }
+    hyprReplProc.exitSeen = false
+    hyprReplProc.command = ["hyprctl", "repl", luaExpr]
+    hyprReplProc.running = true
+  }
+
+  function syncLuaSub() {
+    if (!root.isPrimaryHost) return
+    if (root.wantLuaSub) {
+      root.luaSubRegistered = true
+      applyLua(root.luaRegisterExpr)
+    } else if (root.luaSubRegistered || root.pendingLua !== "") {
+      root.luaSubRegistered = false
+      applyLua(root.luaUnregisterExpr)
+    }
+  }
+
+  function parseLuaKeyEvent(data) {
+    const parts = String(data == null ? "" : data).split(",")
+    if (parts.length !== 4 || parts[0] !== root.luaEventName) return null
+    const kc = Number(parts[1])
+    if (!isFinite(kc) || Math.floor(kc) !== kc || kc <= 8 || kc >= 0x300 + 8) return null
+    const state = Number(parts[2])
+    if (state !== 0 && state !== 1 && state !== 2) return null
+    const code = kc - 8
+    const timeMs = Number(parts[3])
+    const stamp = isFinite(timeMs) && timeMs >= 0 ? timeMs : 0
+    const sig = code + ":" + state
+    const now = Date.now()
+    const dup = sig === root.lastLuaSig && ((stamp > 0 && stamp === root.lastLuaStamp) || (now - root.lastLuaAt) < 25)
+    root.lastLuaSig = sig
+    root.lastLuaStamp = stamp
+    root.lastLuaAt = now
+    if (dup) return null
+    return { code: code, state: state }
+  }
+
   function sendReaderControl(cmd) {
     if (!readerProc.running) return
     try {
@@ -247,9 +316,13 @@ BarWidget {
       root.authCancelled = false
       root.helperMissing = false
       root.userInitiatedCasting = true
+      if (root.readerWantMouse && root.helperInstalled && !root.directEvdevAvailable) {
+        root.helperOptInActive = true
+      }
       root.statusError = ""
     } else {
       root.userInitiatedCasting = false
+      root.helperOptInActive = false
       root.terminalAuthPaused = false
       clearPills()
       root.activeMods = []
@@ -395,30 +468,37 @@ BarWidget {
     const obj = Model.parseReaderLine(line)
     if (!obj) return
     if (obj.type === "status") {
+      if (obj.evdevAvailable !== undefined) root.directEvdevAvailable = obj.evdevAvailable === true
+      if (obj.helperInstalled !== undefined) root.helperInstalled = obj.helperInstalled === true
       if (obj.ok === true) {
         root.readerRestartAttempts = 0
         root.authRequired = false
         root.authCancelled = false
         root.helperMissing = false
         root.statusError = ""
+        root.readerMode = Model.sanitizeText(obj.mode || "", 24)
         root.deviceCount = Number(obj.devices || 0)
         root.activeLayout = Model.sanitizeText(obj.layout || "us", 24)
       } else if (obj.reason === "helper_not_installed") {
-        root.helperMissing = true
+        root.helperMissing = !root.luaBusSupported
         root.authRequired = false
-        root.userInitiatedCasting = false
-        root.statusError = Model.sanitizeText(obj.detail || "", 160)
-        if (root.casting) root.casting = false
+        root.helperOptInActive = false
+        if (!root.luaBusSupported) {
+          root.userInitiatedCasting = false
+          root.statusError = Model.sanitizeText(obj.detail || "", 160)
+          if (root.casting) root.casting = false
+        }
       } else if (obj.reason === "pkexec_required") {
         root.helperMissing = false
         root.authRequired = true
         root.statusError = Model.sanitizeText(obj.detail || "", 160)
       } else if (obj.reason === "auth_cancelled") {
         root.authRequired = true
-        root.authCancelled = true
+        root.authCancelled = !root.luaBusSupported
+        root.helperOptInActive = false
         root.userInitiatedCasting = false
         root.statusError = Model.sanitizeText(obj.detail || "Authorization cancelled.", 160)
-        if (root.casting) root.casting = false
+        if (!root.luaBusSupported && root.casting) root.casting = false
       } else {
         root.statusError = Model.sanitizeText(obj.detail || obj.reason || "Input reader error", 160)
         if (root.casting && obj.reason !== "no_devices") root.casting = false
@@ -469,6 +549,7 @@ BarWidget {
   onSessionLockedChanged: {
     if (sessionLocked) {
       root.userInitiatedCasting = false
+      root.helperOptInActive = false
     } else {
       root.readerRestartAttempts = 0
       root.readerRetryCooldown = false
@@ -476,10 +557,13 @@ BarWidget {
     }
   }
 
+  onWantLuaSubChanged: syncLuaSub()
+
   onIsPrimaryHostChanged: {
     if (!isPrimaryHost) {
       primarySettleTimer.stop()
       root.primarySettled = false
+      root.luaSubRegistered = false
       root.pills = []
       root.ripples = []
       root.activeMods = []
@@ -496,6 +580,10 @@ BarWidget {
   Component.onDestruction: {
     primarySettleTimer.stop()
     readerRestartTimer.stop()
+    if (root.luaSubRegistered) {
+      root.luaSubRegistered = false
+      applyLua(root.luaUnregisterExpr)
+    }
     root.primarySettled = false
   }
 
@@ -564,7 +652,13 @@ BarWidget {
     interval: 120
     repeat: false
     running: false
-    onTriggered: root.primarySettled = root.isPrimaryHost
+    onTriggered: {
+      root.primarySettled = root.isPrimaryHost
+      if (root.primarySettled && !checkProc.running) {
+        checkProc.running = true
+      }
+      if (root.primarySettled) root.syncLuaSub()
+    }
   }
 
   Timer {
@@ -602,6 +696,55 @@ BarWidget {
         root.readerRetryCooldown = true
         readerRestartTimer.restart()
       }
+    }
+  }
+
+  Process {
+    id: hyprReplProc
+    property bool exitSeen: false
+    running: false
+    command: ["hyprctl", "repl", "return 0"]
+    stdout: SplitParser {
+      onRead: function(line) {
+        const text = String(line || "").trim()
+        if (text === "" || text === "ok") return
+        if (text.indexOf("not in lua") !== -1 || text.indexOf("unknown command") !== -1 || text.indexOf("nil value") !== -1) {
+          root.luaBusSupported = false
+          root.luaSubRegistered = false
+        }
+      }
+    }
+    onExited: function(exitCode) {
+      exitSeen = true
+      if (exitCode !== 0 && root.luaSubRegistered) {
+        root.luaBusSupported = false
+        root.luaSubRegistered = false
+      }
+      if (root.pendingLua !== "") {
+        const nextLua = root.pendingLua
+        root.pendingLua = ""
+        root.applyLua(nextLua)
+      }
+    }
+  }
+
+  Connections {
+    target: Hyprland
+    enabled: root.isPrimaryHost && root.useHyprlandBus
+
+    function onRawEvent(event) {
+      if (!event) return
+      if (event.name === "configreloaded") {
+        if (root.wantLuaSub) {
+          root.applyLua(root.luaRegisterExpr)
+          root.sendReaderControl("reload_keymap")
+        }
+        return
+      }
+      if (!root.wantLuaSub || event.name !== "custom") return
+      const parsed = root.parseLuaKeyEvent(event.data)
+      if (!parsed) return
+      root.sendReaderControl("key " + parsed.code + " " + parsed.state)
     }
   }
 
@@ -853,10 +996,10 @@ BarWidget {
           }
         }
 
-        // Session-scoped authorization info / helper-missing / cancelled notice
+        // Optional mouse/touch helper notice / non-Lua fallback notice / cancelled notice
         BorderSurface {
           id: permBanner
-          visible: root.helperMissing || root.authCancelled || (root.authRequired && !root.casting)
+          visible: root.helperMissing || root.authCancelled || (root.mouseNeedsOptionalHelper && !root.casting) || (root.mouseNeedsOptionalHelper && root.casting && !root.helperInstalled)
           width: parent.width
           radius: Commons.Style.cornerRadius
           padding: Commons.Style.space(10)
@@ -876,7 +1019,9 @@ BarWidget {
               wrapMode: Text.WordWrap
               text: root.helperMissing
                 ? strings.t("popup.perm.helper.title")
-                : (root.authCancelled ? strings.t("popup.perm.cancelled.title") : strings.t("popup.perm.title"))
+                : (root.authCancelled
+                  ? strings.t("popup.perm.cancelled.title")
+                  : (root.helperInstalled ? strings.t("popup.perm.title") : strings.t("popup.perm.optional.title")))
               color: (root.authCancelled || root.helperMissing) ? root.panelUrgentColor : root.panelAccentColor
               font.family: root.panelFontFamily
               font.pixelSize: Commons.Style.font.bodySmall
@@ -889,14 +1034,16 @@ BarWidget {
               wrapMode: Text.WordWrap
               text: root.helperMissing
                 ? strings.t("popup.perm.helper.body")
-                : (root.authCancelled ? strings.t("popup.perm.cancelled.body") : strings.t("popup.perm.body"))
+                : (root.authCancelled
+                  ? strings.t("popup.perm.cancelled.body")
+                  : (root.helperInstalled ? strings.t("popup.perm.body") : strings.t("popup.perm.optional.body")))
               color: root.panelTextColor
               font.family: root.panelFontFamily
               font.pixelSize: Commons.Style.font.caption
             }
 
             Text {
-              visible: root.helperMissing
+              visible: root.helperMissing || (root.mouseNeedsOptionalHelper && !root.helperInstalled)
               textFormat: Text.PlainText
               width: parent.width
               wrapMode: Text.WrapAnywhere
@@ -1788,11 +1935,13 @@ BarWidget {
 
         Text {
           id: statusLine
-          visible: root.deviceCount > 0 && !root.authCancelled
+          visible: (root.deviceCount > 0 || root.useHyprlandBus) && !root.authCancelled
           textFormat: Text.PlainText
           width: parent.width
           elide: Text.ElideRight
-          text: strings.tn("popup.status.devices", root.deviceCount).arg(Commons.I18n.formatNumber(root.deviceCount))
+          text: (root.readerMode === "hyprland-bus"
+            ? strings.t("popup.status.hyprbus")
+            : strings.tn("popup.status.devices", root.deviceCount).arg(Commons.I18n.formatNumber(root.deviceCount)))
             + " · " + strings.t("popup.status.layout").arg(root.activeLayout)
           color: root.panelMutedColor
           font.family: root.panelFontFamily

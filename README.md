@@ -6,11 +6,17 @@ A native keystroke, shortcut, and pointer visualizer built inside `omarchy-shell
 
 ## Quick Start (From the Beginning)
 
-### 1. Install & enable the plugin
+### 1. Install & enable (zero setup for keyboard casting)
 From Git (Omarchy Marketplace):
 
 ```bash
 omarchy plugin add https://github.com/quitefoundry/omakeycastr --enable
+```
+
+`--enable` automatically asks which bar section to place `󰘳` in (defaults to `right`). If you skipped `--enable` or want to move it later, run:
+
+```bash
+omarchy bar put io.github.quitefoundry.omakeycastr --section right
 ```
 
 Or if developing locally inside `~/.config/omarchy/plugins/io.github.quitefoundry.omakeycastr`:
@@ -20,8 +26,16 @@ omarchy plugin validate ~/.config/omarchy/plugins/io.github.quitefoundry.omakeyc
 omarchy-shell shell rescanPlugins
 ```
 
-### 2. Install the system-owned helper (one-time, root-immutable)
-Wayland isolates global keyboard/mouse monitoring for security. Rather than granting every process under your account persistent access to `/dev/input/event*` via the `input` group — and **never** executing user-writable plugin code as root — OmaKeyCastr splits privileged reading into a small, stdlib-only helper (`keycastr-evdev-helper.py`) that must be installed in a **root-owned, user-immutable** location before `pkexec` can invoke it:
+### 2. Configure and start casting
+By default on Omarchy 4.5 / 4.6+ (Hyprland 0.56+ Lua mode), **all keyboard features work immediately with zero `sudo`, zero `pkexec`, and zero group changes** via Hyprland's Lua key event bus (`hl.on("input.keyboard.key", ...)`, detached whenever toggled off, locked, or paused) feeding the unprivileged `keycastr-reader.py --hyprland-bus` resolver.
+
+- **Left-click `󰘳`** on the bar to open the **Display / General** settings popup.
+- Turn on the top-right capture toggle (or **Right-click `󰘳`** on the bar anytime) to start live capture.
+- **Middle-click `󰘳`** (or click **Test Bezel** in the popup) to preview bezels without enabling live capture.
+- Switch between **Default**, **Svelte**, and **Minimal** visualizers, pick **Command Only / Modified / All Keys**, tune sliders/colors in **Display**, and choose **Screen Placement** or **Modifier Labels** in **General**.
+
+### 3. Optional: mouse, touchpad & touchscreen capture (root-owned helper)
+Hyprland's Lua event bus exposes keyboard events (`input.keyboard.key`) only, so **Display Mouse Events** defaults to **`None`**. If you also want mouse clicks, touchpad taps, and touchscreen taps visualized, install the standalone, stdlib-only helper (`keycastr-evdev-helper.py`) in a **root-owned, user-immutable** location so `pkexec` can run it for the casting session:
 
 ```bash
 # Review the standalone helper first, then install as root:root (mode 0755):
@@ -36,24 +50,11 @@ Before calling `pkexec`, `keycastr-reader.py` verifies that **every** path compo
 - Opens only keyboard, mouse, touchpad, and touchscreen character devices strictly read-only (`O_RDONLY | O_NONBLOCK | O_CLOEXEC`).
 - Closes every `/dev/input/event*` file descriptor immediately whenever capture is paused (session lock, unknown focus, sensitive window, or terminal `ECHO=0` prompt) so no events are read or buffered while paused.
 - Terminates immediately when casting is turned off, the session locks, or `omarchy-shell` exits.
-- If your session already has read access to `/dev/input/event*`, the unprivileged reader uses it directly without invoking `pkexec` (and applies the same close-fds behavior while paused).
+- If your session already has direct read access to `/dev/input/event*` and mouse capture is enabled, the unprivileged reader uses it directly without invoking `pkexec` (and never runs both backends simultaneously).
 
-> **Note:** Opening the popup or running `--check` never invokes `pkexec`. Authorization is only requested when you explicitly start casting.
+> **Note:** Opening the popup or running `--check` never invokes `pkexec`. Authorization is only requested when you explicitly enable casting with mouse/touch capture and the system-owned helper installed.
 
-### 3. Add OmaKeyCastr to your bar
-Place the `󰘳` toggle widget in your bar (supports horizontal top/bottom and vertical left/right bars):
-
-```bash
-omarchy bar put io.github.quitefoundry.omakeycastr --section right
-```
-
-### 4. Configure and start casting
-- **Left-click `󰘳`** on the bar to open the **Display / General** settings popup.
-- Turn on the top-right capture toggle (or **Right-click `󰘳`** on the bar anytime) to start live capture.
-- **Middle-click `󰘳`** (or click **Test Bezel** in the popup) to preview bezels without enabling live capture.
-- Switch between **Default**, **Svelte**, and **Minimal** visualizers, adjust **Display Mouse Events**, pick **Command Only / Modified / All Keys**, tune sliders/colors in **Display**, and choose **Screen Placement** or **Modifier Labels** in **General**.
-
-### 5. Optional global Hyprland shortcut
+### 4. Optional global Hyprland shortcut
 Click **Copy IPC** inside the **General** tab, or bind any key in `~/.config/hypr/bindings.conf`:
 
 ```bash
@@ -95,7 +96,8 @@ Captures physical mouse buttons (`left`, `right`, `middle`, `back`, `forward`), 
 
 ## Multi-Laptop & Hardware Compatibility
 
-- **Universal Linux evdev + XKB:** Reads `/dev/input/event*` via `libevdev` and resolves symbols through `libxkbcommon` using Hyprland's active `input:kb_layout`, `input:kb_variant`, and `input:kb_options`, with 5-second hotplug probing for USB/Bluetooth keyboards and keypads.
+- **Hyprland Lua key event bus (default) + XKB:** Receives keycodes straight from Hyprland's Lua `input.keyboard.key` signal (zero setup) and resolves symbols through `libxkbcommon` using Hyprland's active `input:kb_layout`, `input:kb_variant`, and `input:kb_options`.
+- **Optional Linux evdev backend:** When optional mouse/touch capture is enabled (or on older non-Lua Hyprland), reads `/dev/input/event*` via `libevdev` with 5-second hotplug probing for USB/Bluetooth keyboards and keypads.
 - **Laptop OEM WMI / HID Hotkeys:** Automatically detects keyboard and OEM hotkey sub-devices (HP WMI, Dell WMI, ThinkPad ACPI, ASUS WMI, Acer WMI, Intel HID, Video Bus, Apple HID) covering `Bright+`/`Bright-`, `Kbd+`/`Kbd-`/`KbdLight`, `Vol+`/`Vol-`/`Mute`/`MicMute`, `Play`/`Next`/`Prev`, `Display`, `Camera`, `Touchpad`, `Airplane` (`KEY_RFKILL`), `WiFi`, `BT`, and `FnLock`, with cross-device deduplication so WMI + AT controllers do not double-fire.
 - **Why OEM `F1`/`F4` or `Fn` keys behave differently across laptops:**
   - Most laptops handle standalone `Fn` inside Embedded Controller firmware (`Fn` itself only emits if firmware exposes `KEY_FN`, while resulting `Fn+F1..F12` or media keys always appear).
@@ -105,7 +107,7 @@ Captures physical mouse buttons (`left`, `right`, `middle`, `back`, `forward`), 
 
 ## Keystroke Security, Privacy & Omarchy Compliance
 
-1. **System-Owned, Session-Scoped Read-Only Capture:** When unprivileged read access to `/dev/input/event*` is unavailable, `pkexec` only ever executes the strictly fixed, root-owned, non-writable helper `/usr/lib/omakeycastr/keycastr-evdev-helper.py` in isolated mode (`/usr/bin/python3 -I -B`) after verifying root ownership and immutability of the entire path chain (plus `/usr/bin/python3` and `/usr/bin/pkexec`). Plugin-managed files under `~/.config/omarchy/plugins/` are **never** executed as root. No persistent `input` group change, no `sudoers` rules, no `/tmp` PID files, and no remote pipe-to-shell scripts are used. All device handles are opened read-only (`O_RDONLY | O_NONBLOCK | O_CLOEXEC`), closed immediately on pause, and released on stop, lock, or shell exit.
+1. **Unprivileged Default + Immutable Optional Mouse Helper:** Keyboard casting runs completely unprivileged via Hyprland's Lua key event bus (`hl.on("input.keyboard.key", ...)`, detached whenever toggled off, locked, or paused) feeding the unprivileged `keycastr-reader.py --hyprland-bus` resolver. For optional mouse/touch capture when direct `/dev/input/event*` read access is unavailable, `pkexec` only ever executes the strictly fixed, root-owned, non-writable helper `/usr/lib/omakeycastr/keycastr-evdev-helper.py` in isolated mode (`/usr/bin/python3 -I -B`) after verifying root ownership and immutability of the entire path chain (plus `/usr/bin/python3` and `/usr/bin/pkexec`). Plugin-managed files under `~/.config/omarchy/plugins/` are **never** executed as root. No persistent `input` group change, no `sudoers` rules, no `/tmp` PID files, and no remote pipe-to-shell scripts are used. All device handles are opened read-only (`O_RDONLY | O_NONBLOCK | O_CLOEXEC`), closed immediately on pause, and released on stop, lock, or shell exit.
 2. **Ephemeral In-Memory Processing (Zero Keylogging):** Keystrokes and click events remain solely in volatile QML memory during their display lifetime (`lingerMs + fadeMs`) and are cleared immediately on expiration, toggle-off, lock, unknown focus, or pause. Only UI preferences (`~/.local/state/omarchy/omakeycastr.json`) touch disk; zero network sockets or HTTP endpoints exist.
 3. **Shortcuts-Only Default, Fail-Closed Pause & Best-Effort Guards:**
    - **Shortcuts only by default:** All three visualizers (`Default`, `Svelte`, `Minimal`) default to showing shortcuts/modifiers/special keys only (`displayMode: "command"`, `svelteDisplayAll: false`, `minimalDisplayAll: false`). Full typing display is strictly opt-in.
@@ -122,9 +124,8 @@ Captures physical mouse buttons (`left`, `right`, `middle`, `back`, `forward`), 
 
 Uses packages already standard on Omarchy:
 - `python3` (standard library only; no external `pip` packages)
-- `polkit` (`pkexec`) for session-scoped read-only capture authorization when starting without direct `/dev/input/event*` access
-- `libevdev` (`libevdev.so.2`) and `libxkbcommon` (`libxkbcommon.so.0`)
-- `hyprctl` + Hyprland UNIX socket (active XKB config and cursor position for click ripples)
+- `libxkbcommon` (`libxkbcommon.so.0`) and `hyprctl` (active XKB config, Lua key event bus, and cursor position for optional click ripples)
+- `polkit` (`pkexec`) and `libevdev` (`libevdev.so.2`) — **optional**, only for mouse/touch capture without direct `/dev/input/event*` access
 - `wl-copy` (`wl-clipboard`, optional for popup copy buttons)
 
 ---
