@@ -22,6 +22,7 @@ BarWidget {
   property int nextRippleId: 1
   property bool authRequired: false
   property bool authCancelled: false
+  property bool helperMissing: false
   property bool userInitiatedCasting: false
   property bool sessionAllowPkexec: false
   property bool sessionStartPaused: false
@@ -78,10 +79,13 @@ BarWidget {
 
   readonly property string readerPath: decodeURIComponent(
     String(Qt.resolvedUrl("keycastr-reader.py")).replace(/^file:\/\//, ""))
+  readonly property string helperSourcePath: decodeURIComponent(
+    String(Qt.resolvedUrl("keycastr-evdev-helper.py")).replace(/^file:\/\//, ""))
+  readonly property string helperInstallCommand: "sudo install -D -o root -g root -m 0755 \"" + helperSourcePath + "\" /usr/lib/omakeycastr/keycastr-evdev-helper.py"
   readonly property string stateDirPath: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/omarchy"
   readonly property string stateFilePath: stateDirPath + "/omakeycastr.json"
   readonly property string ipcToggleCommand: "omarchy-shell io.github.quitefoundry.omakeycastr toggle"
-  readonly property bool wantReader: root.primarySettled && root.casting && !root.sessionLocked && !root.authCancelled
+  readonly property bool wantReader: root.primarySettled && root.casting && !root.sessionLocked && !root.authCancelled && !root.helperMissing
   readonly property bool shouldRunReader: wantReader && !root.readerCommandRestarting && !root.readerRetryCooldown
   readonly property bool readerWantMouse: root.mouseMode !== "none"
   readonly property bool readerWantCursor: root.mouseMode === "pointer" || root.mouseMode === "both"
@@ -241,6 +245,7 @@ BarWidget {
     const want = enabled === true
     if (want) {
       root.authCancelled = false
+      root.helperMissing = false
       root.userInitiatedCasting = true
       root.statusError = ""
     } else {
@@ -308,6 +313,7 @@ BarWidget {
     if (checkProc.running) return
     root.statusError = ""
     root.authCancelled = false
+    root.helperMissing = false
     checkProc.running = true
   }
 
@@ -393,10 +399,18 @@ BarWidget {
         root.readerRestartAttempts = 0
         root.authRequired = false
         root.authCancelled = false
+        root.helperMissing = false
         root.statusError = ""
         root.deviceCount = Number(obj.devices || 0)
         root.activeLayout = Model.sanitizeText(obj.layout || "us", 24)
+      } else if (obj.reason === "helper_not_installed") {
+        root.helperMissing = true
+        root.authRequired = false
+        root.userInitiatedCasting = false
+        root.statusError = Model.sanitizeText(obj.detail || "", 160)
+        if (root.casting) root.casting = false
       } else if (obj.reason === "pkexec_required") {
+        root.helperMissing = false
         root.authRequired = true
         root.statusError = Model.sanitizeText(obj.detail || "", 160)
       } else if (obj.reason === "auth_cancelled") {
@@ -839,15 +853,15 @@ BarWidget {
           }
         }
 
-        // Session-scoped authorization info / cancelled notice
+        // Session-scoped authorization info / helper-missing / cancelled notice
         BorderSurface {
           id: permBanner
-          visible: root.authCancelled || (root.authRequired && !root.casting)
+          visible: root.helperMissing || root.authCancelled || (root.authRequired && !root.casting)
           width: parent.width
           radius: Commons.Style.cornerRadius
           padding: Commons.Style.space(10)
-          color: Commons.Util.alpha(root.authCancelled ? root.panelUrgentColor : root.panelAccentColor, 0.12)
-          borderSpec: Commons.Border.flat(Commons.Util.alpha(root.authCancelled ? root.panelUrgentColor : root.panelAccentColor, 0.55), Math.max(1, Commons.Style.space(1)))
+          color: Commons.Util.alpha((root.authCancelled || root.helperMissing) ? root.panelUrgentColor : root.panelAccentColor, 0.12)
+          borderSpec: Commons.Border.flat(Commons.Util.alpha((root.authCancelled || root.helperMissing) ? root.panelUrgentColor : root.panelAccentColor, 0.55), Math.max(1, Commons.Style.space(1)))
           implicitHeight: permCol.implicitHeight + Commons.Style.space(20)
 
           Column {
@@ -860,8 +874,10 @@ BarWidget {
               textFormat: Text.PlainText
               width: parent.width
               wrapMode: Text.WordWrap
-              text: root.authCancelled ? strings.t("popup.perm.cancelled.title") : strings.t("popup.perm.title")
-              color: root.authCancelled ? root.panelUrgentColor : root.panelAccentColor
+              text: root.helperMissing
+                ? strings.t("popup.perm.helper.title")
+                : (root.authCancelled ? strings.t("popup.perm.cancelled.title") : strings.t("popup.perm.title"))
+              color: (root.authCancelled || root.helperMissing) ? root.panelUrgentColor : root.panelAccentColor
               font.family: root.panelFontFamily
               font.pixelSize: Commons.Style.font.bodySmall
               font.bold: true
@@ -871,10 +887,24 @@ BarWidget {
               textFormat: Text.PlainText
               width: parent.width
               wrapMode: Text.WordWrap
-              text: root.authCancelled ? strings.t("popup.perm.cancelled.body") : strings.t("popup.perm.body")
+              text: root.helperMissing
+                ? strings.t("popup.perm.helper.body")
+                : (root.authCancelled ? strings.t("popup.perm.cancelled.body") : strings.t("popup.perm.body"))
               color: root.panelTextColor
               font.family: root.panelFontFamily
               font.pixelSize: Commons.Style.font.caption
+            }
+
+            Text {
+              visible: root.helperMissing
+              textFormat: Text.PlainText
+              width: parent.width
+              wrapMode: Text.WrapAnywhere
+              text: root.helperInstallCommand
+              color: root.panelAccentColor
+              font.family: root.panelFontFamily
+              font.pixelSize: Commons.Style.font.caption
+              font.bold: true
             }
 
             Row {

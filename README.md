@@ -20,14 +20,23 @@ omarchy plugin validate ~/.config/omarchy/plugins/io.github.quitefoundry.omakeyc
 omarchy-shell shell rescanPlugins
 ```
 
-### 2. Session-scoped capture authorization (no permanent group membership)
-Wayland isolates global keyboard/mouse monitoring for security. Rather than granting every process under your account persistent access to `/dev/input/event*` via the `input` group, OmaKeyCastr uses a minimal session-scoped read-only helper (`keycastr-evdev-helper.py`) started via Polkit (`pkexec`) **only when you explicitly turn casting on**:
+### 2. Install the system-owned helper (one-time, root-immutable)
+Wayland isolates global keyboard/mouse monitoring for security. Rather than granting every process under your account persistent access to `/dev/input/event*` via the `input` group — and **never** executing user-writable plugin code as root — OmaKeyCastr splits privileged reading into a small, stdlib-only helper (`keycastr-evdev-helper.py`) that must be installed in a **root-owned, user-immutable** location before `pkexec` can invoke it:
 
-- Runs in isolated Python mode (`python3 -I -B`) with standard-library modules only — no network, no subprocesses, no disk writes, and no environment reads.
+```bash
+# Review the standalone helper first, then install as root:root (mode 0755):
+sudo install -D -o root -g root -m 0755 \
+  ~/.config/omarchy/plugins/io.github.quitefoundry.omakeycastr/keycastr-evdev-helper.py \
+  /usr/lib/omakeycastr/keycastr-evdev-helper.py
+```
+
+Before calling `pkexec`, `keycastr-reader.py` verifies that **every** path component of `/usr/lib/omakeycastr/keycastr-evdev-helper.py`, `/usr/bin/python3`, and `/usr/bin/pkexec` is owned by `uid 0` and not group- or world-writable (and that the helper itself is a regular file with no symlinks). If verification fails or the helper is not installed, `pkexec` is refused completely — plugin-directory code is never elevated.
+
+- Runs in isolated Python mode (`/usr/bin/python3 -I -B`) with standard-library modules only — no network, no subprocesses, no disk writes, and no environment reads.
 - Opens only keyboard, mouse, touchpad, and touchscreen character devices strictly read-only (`O_RDONLY | O_NONBLOCK | O_CLOEXEC`).
 - Closes every `/dev/input/event*` file descriptor immediately whenever capture is paused (session lock, unknown focus, sensitive window, or terminal `ECHO=0` prompt) so no events are read or buffered while paused.
 - Terminates immediately when casting is turned off, the session locks, or `omarchy-shell` exits.
-- If your session already has read access to `/dev/input/event*`, the unprivileged reader uses it directly without prompting `pkexec` (and applies the same close-fds behavior while paused).
+- If your session already has read access to `/dev/input/event*`, the unprivileged reader uses it directly without invoking `pkexec` (and applies the same close-fds behavior while paused).
 
 > **Note:** Opening the popup or running `--check` never invokes `pkexec`. Authorization is only requested when you explicitly start casting.
 
@@ -96,7 +105,7 @@ Captures physical mouse buttons (`left`, `right`, `middle`, `back`, `forward`), 
 
 ## Keystroke Security, Privacy & Omarchy Compliance
 
-1. **Session-Scoped, Read-Only Capture:** When unprivileged read access to `/dev/input/event*` is unavailable, `keycastr-evdev-helper.py` runs via Polkit (`pkexec /usr/bin/python3 -I -B`) only while the user explicitly enables casting — no persistent `input` group change, no `sudoers` rules, no `/tmp` PID files, and no remote pipe-to-shell scripts. All device handles are opened read-only (`O_RDONLY | O_NONBLOCK | O_CLOEXEC`), closed immediately on pause, and released on stop, lock, or shell exit.
+1. **System-Owned, Session-Scoped Read-Only Capture:** When unprivileged read access to `/dev/input/event*` is unavailable, `pkexec` only ever executes the strictly fixed, root-owned, non-writable helper `/usr/lib/omakeycastr/keycastr-evdev-helper.py` in isolated mode (`/usr/bin/python3 -I -B`) after verifying root ownership and immutability of the entire path chain (plus `/usr/bin/python3` and `/usr/bin/pkexec`). Plugin-managed files under `~/.config/omarchy/plugins/` are **never** executed as root. No persistent `input` group change, no `sudoers` rules, no `/tmp` PID files, and no remote pipe-to-shell scripts are used. All device handles are opened read-only (`O_RDONLY | O_NONBLOCK | O_CLOEXEC`), closed immediately on pause, and released on stop, lock, or shell exit.
 2. **Ephemeral In-Memory Processing (Zero Keylogging):** Keystrokes and click events remain solely in volatile QML memory during their display lifetime (`lingerMs + fadeMs`) and are cleared immediately on expiration, toggle-off, lock, unknown focus, or pause. Only UI preferences (`~/.local/state/omarchy/omakeycastr.json`) touch disk; zero network sockets or HTTP endpoints exist.
 3. **Shortcuts-Only Default, Fail-Closed Pause & Best-Effort Guards:**
    - **Shortcuts only by default:** All three visualizers (`Default`, `Svelte`, `Minimal`) default to showing shortcuts/modifiers/special keys only (`displayMode: "command"`, `svelteDisplayAll: false`, `minimalDisplayAll: false`). Full typing display is strictly opt-in.
@@ -146,7 +155,13 @@ omarchy plugin update io.github.quitefoundry.omakeycastr
 omarchy plugin remove io.github.quitefoundry.omakeycastr
 ```
 
-This disables the widget in `omarchy-shell` and removes its plugin directory. To also clear saved preferences, delete `~/.local/state/omarchy/omakeycastr.json`. If installed manually without Git, delete `~/.config/omarchy/plugins/io.github.quitefoundry.omakeycastr` and `~/.local/state/omarchy/omakeycastr.json`, then run `omarchy-shell shell rescanPlugins`.
+This disables the widget in `omarchy-shell` and removes its plugin directory. If you installed the optional system-owned helper, remove it with:
+
+```bash
+sudo rm -rf /usr/lib/omakeycastr
+```
+
+To also clear saved preferences, delete `~/.local/state/omarchy/omakeycastr.json`. If installed manually without Git, delete `~/.config/omarchy/plugins/io.github.quitefoundry.omakeycastr` and `~/.local/state/omarchy/omakeycastr.json`, then run `omarchy-shell shell rescanPlugins`.
 
 ---
 

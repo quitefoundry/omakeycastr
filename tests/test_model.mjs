@@ -39,6 +39,11 @@ print(kr.classify_key(evdev, xkb, st, bst, 464, [])["key"])
 print(kr.classify_key(evdev, xkb, st, bst, 247, [])["key"])
 assert kr.classify_key(evdev, xkb, st, bst, 0, []) is None
 assert kr.classify_key(evdev, xkb, st, bst, 143, []) is None
+assert kr.SYSTEM_HELPER_PATH == "/usr/lib/omakeycastr/keycastr-evdev-helper.py"
+assert kr.verify_system_helper(${JSON.stringify(path.join(pluginDir, "keycastr-evdev-helper.py"))}) is False
+assert kr.verify_system_binary("/usr/bin/python3") is True
+assert kr.verify_system_binary("/usr/bin/pkexec") is True
+assert kr._is_root_immutable_chain("/tmp/nonexistent_helper.py") is False
 `,
   ], { encoding: "utf8" }).trim().split("\n");
   assert.equal(pyRes[0], "a");

@@ -21,11 +21,16 @@ import os
 import select
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
 import termios
 import time
+
+SYSTEM_HELPER_PATH = "/usr/lib/omakeycastr/keycastr-evdev-helper.py"
+SYSTEM_PYTHON_PATH = "/usr/bin/python3"
+SYSTEM_PKEXEC_PATH = "/usr/bin/pkexec"
 
 FRAME_DEVICE = struct.Struct("<cHBBBii")
 FRAME_EVENT = struct.Struct(f"<cH{struct.calcsize('llHHI')}s")
@@ -920,6 +925,49 @@ def prune_dead_fds(
     return dropped
 
 
+def _is_root_immutable_chain(path: str, allow_leaf_symlink: bool = False) -> bool:
+    if not path.startswith("/"):
+        return False
+    parts = [p for p in path.split("/") if p]
+    cur = "/"
+    try:
+        root_st = os.lstat(cur)
+        if root_st.st_uid != 0 or (root_st.st_mode & 0o022):
+            return False
+    except OSError:
+        return False
+    for idx, part in enumerate(parts):
+        cur = os.path.join(cur, part)
+        is_leaf = idx == (len(parts) - 1)
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode):
+            if not (is_leaf and allow_leaf_symlink):
+                return False
+            if st.st_uid != 0:
+                return False
+            resolved = os.path.realpath(cur)
+            return _is_root_immutable_chain(resolved, allow_leaf_symlink=False)
+        if st.st_uid != 0 or (st.st_mode & 0o022):
+            return False
+        if is_leaf:
+            if not stat.S_ISREG(st.st_mode):
+                return False
+        elif not stat.S_ISDIR(st.st_mode):
+            return False
+    return True
+
+
+def verify_system_helper(path: str = SYSTEM_HELPER_PATH) -> bool:
+    return path == SYSTEM_HELPER_PATH and _is_root_immutable_chain(path, allow_leaf_symlink=False)
+
+
+def verify_system_binary(path: str) -> bool:
+    return _is_root_immutable_chain(path, allow_leaf_symlink=True)
+
+
 def close_direct_devices(devices: dict[str, dict], probed_paths: set[str]) -> None:
     for path, info in list(devices.items()):
         fd = info.get("fd")
@@ -994,6 +1042,20 @@ def main() -> int:
     helper_buf = bytearray()
 
     if not devices and perm_denied > 0:
+        helper_ok = (
+            verify_system_helper(SYSTEM_HELPER_PATH)
+            and verify_system_binary(SYSTEM_PYTHON_PATH)
+            and verify_system_binary(SYSTEM_PKEXEC_PATH)
+        )
+        if not helper_ok:
+            emit({
+                "type": "status",
+                "ok": False,
+                "reason": "helper_not_installed",
+                "detail": f"System-owned helper not installed or failed ownership verification: {SYSTEM_HELPER_PATH}",
+                "nodes": total_nodes,
+            })
+            return 0 if check_only else 1
         if check_only or not allow_pkexec:
             emit({
                 "type": "status",
@@ -1046,8 +1108,7 @@ def main() -> int:
             "mode": "direct",
         })
     else:
-        helper_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "keycastr-evdev-helper.py")
-        helper_cmd = ["pkexec", "/usr/bin/python3", "-I", "-B", helper_path]
+        helper_cmd = [SYSTEM_PKEXEC_PATH, SYSTEM_PYTHON_PATH, "-I", "-B", SYSTEM_HELPER_PATH]
         if not enable_mouse:
             helper_cmd.append("--no-mouse")
         if host_paused:
