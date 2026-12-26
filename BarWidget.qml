@@ -97,16 +97,65 @@ BarWidget {
   readonly property string ipcToggleCommand: "omarchy-shell io.github.quitefoundry.omakeycastr toggle"
   readonly property bool readerWantMouse: root.mouseMode !== "none"
   readonly property bool readerWantCursor: root.mouseMode === "pointer" || root.mouseMode === "both"
-  readonly property bool useEvdevBackend: (root.readerWantMouse && (root.directEvdevAvailable || (root.helperInstalled && root.helperOptInActive)))
+  readonly property bool wantsPrintableKeys: (root.visualizer === "default" && root.displayMode === "all")
+    || (root.visualizer === "svelte" && root.svelteDisplayAll)
+    || (root.visualizer === "minimal" && root.minimalDisplayAll)
+  readonly property bool wantsPrivateEvdev: root.readerWantMouse || root.wantsPrintableKeys
+  readonly property bool useEvdevBackend: (root.wantsPrivateEvdev && (root.directEvdevAvailable || (root.helperInstalled && root.helperOptInActive)))
     || (!root.luaBusSupported && (root.directEvdevAvailable || (root.helperInstalled && root.helperOptInActive)))
   readonly property bool useHyprlandBus: root.luaBusSupported && !root.useEvdevBackend
   readonly property bool wantLuaSub: root.primarySettled && root.casting && !root.effectivePaused && root.useHyprlandBus && !root.authCancelled
-  readonly property bool mouseNeedsOptionalHelper: root.readerWantMouse && root.useHyprlandBus && !root.directEvdevAvailable
+  readonly property bool mouseNeedsOptionalHelper: root.wantsPrivateEvdev && root.useHyprlandBus && !root.directEvdevAvailable
   readonly property string luaEventName: "omakeycastr"
+  // Strict in-compositor filter: never broadcasts bare typing, Shift+char, or
+  // sensitive-window input to Hyprland's shared socket2 IPC stream. Only
+  // Super/Ctrl/Alt chords and non-typing command/media keys are ever emitted;
+  // full typing and mouse/touch use the private evdev pipe backend.
   readonly property string luaRegisterExpr:
     'if OMAKEYCASTR_SUB then OMAKEYCASTR_SUB:remove() OMAKEYCASTR_SUB = nil end '
-    + 'OMAKEYCASTR_SUB = hl.on("input.keyboard.key", function(kc, t, state) '
-    + 'hl.dispatch(hl.dsp.event("omakeycastr," .. tostring(kc) .. "," .. tostring(state) .. "," .. tostring(t))) end)'
+    + 'local M = {[29]=hl.is_key_down(37),[97]=hl.is_key_down(105),[56]=hl.is_key_down(64),[100]=hl.is_key_down(108),'
+    + '[125]=hl.is_key_down(133),[126]=hl.is_key_down(134),[42]=hl.is_key_down(50),[54]=hl.is_key_down(62)} '
+    + 'local SE = false local CE = {} '
+    + 'local CM = {[29]=1,[97]=1,[56]=1,[100]=1,[125]=1,[126]=1} '
+    + 'local SH = {[42]=1,[54]=1} '
+    + 'local AL = {[1]=1,[59]=1,[60]=1,[61]=1,[62]=1,[63]=1,[64]=1,[65]=1,[66]=1,[67]=1,[68]=1,[87]=1,[88]=1,'
+    + '[99]=1,[113]=1,[114]=1,[115]=1,[163]=1,[164]=1,[165]=1,[166]=1,[183]=1,[184]=1,[185]=1,[186]=1,[187]=1,'
+    + '[188]=1,[189]=1,[190]=1,[191]=1,[192]=1,[193]=1,[194]=1,[212]=1,[224]=1,[225]=1,[227]=1,[228]=1,[229]=1,'
+    + '[230]=1,[237]=1,[238]=1,[247]=1,[248]=1,[464]=1,[465]=1,[530]=1,[531]=1,[532]=1} '
+    + 'local SP = {"polkit","pinentry","1password","bitwarden","keepass","enpass","dashlane","proton-pass","proton pass",'
+    + '"keyring","kwallet","askpass","gpg-agent","incognito","inprivate","private browsing","sign in","log in",'
+    + '"password","passphrase","passkey","two-factor","two factor","authentication required","unlock vault","verification code"} '
+    + 'local function ws() '
+    + 'local w = hl.get_active_window() '
+    + 'if not w then return false end '
+    + 'local c = tostring(w.class or ""):lower() '
+    + 'if c == "" then return false end '
+    + 'local s = c .. " " .. tostring(w.title or ""):lower() '
+    + 'for i = 1, #SP do if string.find(s, SP[i], 1, true) then return false end end '
+    + 'return true end '
+    + 'local function em(kc, st, t) hl.dispatch(hl.dsp.event("omakeycastr," .. kc .. "," .. st .. "," .. t)) end '
+    + 'local function ch() return M[29] or M[97] or M[56] or M[100] or M[125] or M[126] end '
+    + 'OMAKEYCASTR_SUB = hl.on("input.keyboard.key", function(kc, t, st) '
+    + 'local ec = kc - 8 if ec < 0 or ec >= 768 then return end '
+    + 'if st ~= 0 and st ~= 1 and st ~= 2 then return end '
+    + 'if CM[ec] then '
+    + 'local was = ch() M[ec] = (st ~= 0) '
+    + 'if not ws() then '
+    + 'if st == 0 and CE[ec] then em(kc, 0, t) CE[ec] = nil end '
+    + 'if st == 0 and SE and not ch() then em(50, 0, t) SE = false end '
+    + 'return end '
+    + 'if st == 1 and not was and (M[42] or M[54]) and not SE then em(50, 1, t) SE = true end '
+    + 'CE[ec] = (st ~= 0) or nil em(kc, st, t) '
+    + 'if st == 0 and SE and not ch() then em(50, 0, t) SE = false end '
+    + 'return end '
+    + 'if SH[ec] then '
+    + 'M[ec] = (st ~= 0) '
+    + 'if st == 0 and SE and not (M[42] or M[54]) then em(50, 0, t) SE = false '
+    + 'elseif st == 1 and ch() and ws() and not SE then em(50, 1, t) SE = true end '
+    + 'return end '
+    + 'if not ch() and not AL[ec] then return end '
+    + 'if not ws() then return end '
+    + 'em(kc, st, t) end)'
   readonly property string luaUnregisterExpr:
     'if OMAKEYCASTR_SUB then OMAKEYCASTR_SUB:remove() OMAKEYCASTR_SUB = nil end'
   readonly property bool wantReader: root.primarySettled && root.casting && !root.sessionLocked && !root.authCancelled && (root.useHyprlandBus || !root.helperMissing)
@@ -316,7 +365,7 @@ BarWidget {
       root.authCancelled = false
       root.helperMissing = false
       root.userInitiatedCasting = true
-      if (root.readerWantMouse && root.helperInstalled && !root.directEvdevAvailable) {
+      if (root.wantsPrivateEvdev && root.helperInstalled && !root.directEvdevAvailable) {
         root.helperOptInActive = true
       }
       root.statusError = ""
@@ -554,6 +603,14 @@ BarWidget {
       root.readerRestartAttempts = 0
       root.readerRetryCooldown = false
       root.readerCommandRestarting = false
+    }
+  }
+
+  onWantsPrivateEvdevChanged: {
+    if (root.casting && root.wantsPrivateEvdev && root.helperInstalled && !root.directEvdevAvailable && !root.authCancelled) {
+      root.helperOptInActive = true
+    } else if (!root.wantsPrivateEvdev && root.helperOptInActive) {
+      root.helperOptInActive = false
     }
   }
 

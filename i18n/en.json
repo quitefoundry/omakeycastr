@@ -78,10 +78,10 @@
   "popup.action.test": "Test Bezel",
   "popup.action.clear": "Clear",
   "popup.action.reset": "Reset",
-  "popup.perm.title": "Optional mouse/touch authorization",
-  "popup.perm.body": "Keyboard casting works via Hyprland with no extra permission. Mouse/touch capture requests one-time Polkit authorization (pkexec) for /usr/lib/omakeycastr/keycastr-evdev-helper.py.",
-  "popup.perm.optional.title": "Optional: mouse & touch capture",
-  "popup.perm.optional.body": "Keyboard casting already works with zero setup via Hyprland. To also visualize mouse clicks and touchpad/touchscreen taps, install the root-owned helper:",
+  "popup.perm.title": "Private capture authorization",
+  "popup.perm.body": "Shortcuts-only mode runs via Hyprland with no extra permission. Full typing and mouse/touch capture use a private pipe and request one-time Polkit authorization (pkexec) for /usr/lib/omakeycastr/keycastr-evdev-helper.py.",
+  "popup.perm.optional.title": "Optional: typing & mouse capture",
+  "popup.perm.optional.body": "Shortcuts-only casting already works with zero setup (bare typing is never broadcast over Hyprland IPC). For full typing or mouse/touch capture over a private pipe, install the root-owned helper:",
   "popup.perm.helper.title": "System-owned helper not installed",
   "popup.perm.helper.body": "For security, OmaKeyCastr never executes plugin-writable files as root. After reviewing keycastr-evdev-helper.py, install it as root-owned and immutable:",
   "popup.perm.cancelled.title": "Authorization cancelled",
@@ -92,6 +92,6 @@
     "one": "%1 input device active",
     "other": "%1 input devices active"
   },
-  "popup.status.hyprbus": "Hyprland key event bus active",
+  "popup.status.hyprbus": "Hyprland shortcut bus active",
   "popup.status.layout": "Layout: %1"
 }
