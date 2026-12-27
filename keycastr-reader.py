@@ -16,8 +16,10 @@ import ctypes
 import errno
 import fcntl
 import glob
+import hashlib
 import json
 import os
+import re
 import select
 import signal
 import socket
@@ -666,7 +668,7 @@ def detect_terminal_auth(sock_path: str, uid: int) -> bool:
     return False
 
 
-def query_hyprland_option(option: str) -> str:
+def query_hyprland_option_strict(option: str) -> tuple[bool, str]:
     try:
         proc = subprocess.run(
             ["hyprctl", "getoption", option, "-j"],
@@ -675,14 +677,22 @@ def query_hyprland_option(option: str) -> str:
             timeout=0.5,
             check=False,
         )
-        if proc.returncode == 0 and proc.stdout:
-            data = json.loads(proc.stdout)
-            value = str(data.get("str") or "").strip()
-            if value and value != "[[EMPTY]]":
-                return value
+        if proc.returncode != 0 or not proc.stdout:
+            return (False, "")
+        data = json.loads(proc.stdout)
+        if not isinstance(data, dict) or "str" not in data:
+            return (False, "")
+        value = str(data.get("str") or "").strip()
+        if value == "[[EMPTY]]":
+            value = ""
+        return (True, value)
     except Exception:
-        pass
-    return ""
+        return (False, "")
+
+
+def query_hyprland_option(option: str) -> str:
+    ok, value = query_hyprland_option_strict(option)
+    return value if ok else ""
 
 
 SAFE_BARE_COMMAND_KEYSYMS = {
@@ -781,7 +791,10 @@ def analyze_keymap_safety(xkb, keymap) -> dict | None:
     layout_names: list[str] = []
     for g in range(num_layouts):
         raw_name = xkb.xkb_keymap_layout_get_name(keymap, g)
-        layout_names.append(raw_name.decode("utf-8", errors="replace") if raw_name else "")
+        lname = raw_name.decode("utf-8", errors="replace").strip() if raw_name else ""
+        if not lname:
+            return None
+        layout_names.append(lname)
 
     ctrl_kcs: set[int] = set()
     lalt_kcs: set[int] = set()
@@ -899,34 +912,67 @@ def analyze_keymap_safety(xkb, keymap) -> dict | None:
         "bare": bare_kcs,
         "blocked_hold": blocked_hold_kcs,
         "block_ctrl_alt": bool(non_us or has_text_level3_or_5),
+        "layout_names": layout_names,
     }
+
+
+def _policy_digest(device_snapshots: list[tuple], body: dict) -> str:
+    canonical = json.dumps(
+        {"devices": device_snapshots, "policy": body},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
 
 
 def compute_socket2_safety_policy(xkb) -> tuple[dict, str]:
     """Compute intersection of safe shortcut keycodes across ALL attached Hyprland keyboards."""
-    kb_file = query_hyprland_option("input:kb_file")
+    kb_file_ok, kb_file = query_hyprland_option_strict("input:kb_file")
+    if not kb_file_ok:
+        return ({"type": "socket2_policy", "safe": False, "reason": "kb_file_query_failed"}, "")
     if kb_file:
-        return ({"type": "socket2_policy", "safe": False, "reason": "custom_kb_file"}, f"kb_file:{kb_file}")
+        return ({"type": "socket2_policy", "safe": False, "reason": "custom_kb_file"}, "")
 
     keyboards = query_hyprland_keyboards()
     if not keyboards:
-        return ({"type": "socket2_policy", "safe": False, "reason": "devices_unavailable"}, "no_devices")
+        return ({"type": "socket2_policy", "safe": False, "reason": "devices_unavailable"}, "")
 
     specs: set[tuple[str, str, str, str, str]] = set()
+    active_checks: list[tuple[tuple[str, str, str, str, str], int, str]] = []
+    device_snapshots_set: set[tuple[str, str, str, str, str, int, str]] = set()
     for kb in keyboards:
         if not isinstance(kb, dict):
-            return ({"type": "socket2_policy", "safe": False, "reason": "invalid_device_entry"}, "invalid")
+            return ({"type": "socket2_policy", "safe": False, "reason": "invalid_device_entry"}, "")
+        dev_kb_file = kb.get("kb_file")
+        if dev_kb_file is not None and not isinstance(dev_kb_file, str):
+            return ({"type": "socket2_policy", "safe": False, "reason": "invalid_device_kb_file"}, "")
+        if isinstance(dev_kb_file, str) and dev_kb_file.strip() and dev_kb_file.strip() != "[[EMPTY]]":
+            return ({"type": "socket2_policy", "safe": False, "reason": "custom_device_kb_file"}, "")
+        for field in ("rules", "model", "layout", "variant", "options", "active_keymap"):
+            val = kb.get(field)
+            if val is not None and not isinstance(val, str):
+                return ({"type": "socket2_policy", "safe": False, "reason": f"invalid_{field}"}, "")
         rules = str(kb.get("rules") or "").strip()
         model = str(kb.get("model") or "").strip()
-        layout = str(kb.get("layout") or "").strip() or "us"
+        layout = str(kb.get("layout") or "").strip()
         variant = str(kb.get("variant") or "").strip()
         options = str(kb.get("options") or "").strip()
-        specs.add((rules, model, layout, variant, options))
+        if not layout or layout == "[[EMPTY]]":
+            return ({"type": "socket2_policy", "safe": False, "reason": "missing_keyboard_layout"}, "")
+        active_idx = kb.get("active_layout_index")
+        if isinstance(active_idx, bool) or not isinstance(active_idx, int) or active_idx < 0:
+            return ({"type": "socket2_policy", "safe": False, "reason": "unknown_active_layout"}, "")
+        active_keymap = str(kb.get("active_keymap") or "").strip()
+        if not active_keymap or active_keymap in ("[[EMPTY]]", "(unnamed)") or active_keymap.casefold() == "unknown":
+            return ({"type": "socket2_policy", "safe": False, "reason": "unknown_active_keymap"}, "")
+        spec = (rules, model, layout, variant, options)
+        specs.add(spec)
+        active_checks.append((spec, active_idx, active_keymap))
+        device_snapshots_set.add((rules, model, layout, variant, options, active_idx, active_keymap))
 
-    sig = json.dumps(sorted(specs), separators=(",", ":"))
     ctx = xkb.xkb_context_new(0)
     if not ctx:
-        return ({"type": "socket2_policy", "safe": False, "reason": "xkb_context_failed"}, sig)
+        return ({"type": "socket2_policy", "safe": False, "reason": "xkb_context_failed"}, "")
 
     ctrl_all: set[int] | None = None
     lalt_all: set[int] | None = None
@@ -935,9 +981,11 @@ def compute_socket2_safety_policy(xkb) -> tuple[dict, str]:
     bare_all: set[int] | None = None
     blocked_union: set[int] = set()
     block_ctrl_alt = False
+    layout_names_by_spec: dict[tuple[str, str, str, str, str], list[str]] = {}
 
     try:
-        for rules, model, layout, variant, options in sorted(specs):
+        for spec in sorted(specs):
+            rules, model, layout, variant, options = spec
             names = XkbRuleNames(
                 rules.encode("utf-8") if rules else None,
                 model.encode("utf-8") if model else None,
@@ -947,13 +995,14 @@ def compute_socket2_safety_policy(xkb) -> tuple[dict, str]:
             )
             keymap = xkb.xkb_keymap_new_from_names(ctx, ctypes.byref(names), 0)
             if not keymap:
-                return ({"type": "socket2_policy", "safe": False, "reason": "keymap_compile_failed"}, sig)
+                return ({"type": "socket2_policy", "safe": False, "reason": "keymap_compile_failed"}, "")
             try:
                 res = analyze_keymap_safety(xkb, keymap)
             finally:
                 xkb.xkb_keymap_unref(keymap)
             if res is None:
-                return ({"type": "socket2_policy", "safe": False, "reason": "keymap_analysis_failed"}, sig)
+                return ({"type": "socket2_policy", "safe": False, "reason": "keymap_analysis_failed"}, "")
+            layout_names_by_spec[spec] = res["layout_names"]
             if ctrl_all is None:
                 ctrl_all = set(res["ctrl"])
                 lalt_all = set(res["lalt"])
@@ -971,6 +1020,13 @@ def compute_socket2_safety_policy(xkb) -> tuple[dict, str]:
     finally:
         xkb.xkb_context_unref(ctx)
 
+    for spec, active_idx, active_keymap in active_checks:
+        lnames = layout_names_by_spec.get(spec) or []
+        if active_idx >= len(lnames):
+            return ({"type": "socket2_policy", "safe": False, "reason": "active_layout_out_of_range"}, "")
+        if active_keymap.casefold() != lnames[active_idx].casefold():
+            return ({"type": "socket2_policy", "safe": False, "reason": "active_keymap_mismatch"}, "")
+
     # Always keep Right Alt (xkb 108 / evdev 100) out of shortcut mods and in blocked_hold.
     safe_ctrl = sorted((ctrl_all or set()) - blocked_union - {108})
     safe_lalt = sorted((lalt_all or set()) - blocked_union - {108})
@@ -979,17 +1035,22 @@ def compute_socket2_safety_policy(xkb) -> tuple[dict, str]:
     safe_bare = sorted((bare_all or set()) - blocked_union - {108})
     blocked_hold = sorted(blocked_union | {108})
 
+    body = {
+        "ctrl": safe_ctrl,
+        "lalt": safe_lalt,
+        "super": safe_super,
+        "shift": safe_shift,
+        "blocked_hold": blocked_hold,
+        "bare": safe_bare,
+        "block_ctrl_alt": block_ctrl_alt,
+    }
+    sig = _policy_digest(sorted(device_snapshots_set), body)
     return (
         {
             "type": "socket2_policy",
             "safe": True,
-            "ctrl": safe_ctrl,
-            "lalt": safe_lalt,
-            "super": safe_super,
-            "shift": safe_shift,
-            "blocked_hold": blocked_hold,
-            "bare": safe_bare,
-            "block_ctrl_alt": block_ctrl_alt,
+            "sig": sig,
+            **body,
         },
         sig,
     )
@@ -1460,7 +1521,8 @@ def main() -> int:
             "evdevAvailable": False,
             "helperInstalled": helper_ok,
         })
-        policy, policy_sig = compute_socket2_safety_policy(xkb)
+        policy, computed_sig = compute_socket2_safety_policy(xkb)
+        policy_sig = computed_sig if (policy.get("safe") is True and computed_sig) else ""
         emit(policy)
     elif not use_helper:
         if host_paused:
@@ -1613,33 +1675,20 @@ def main() -> int:
 
     bus_info = {"mouse": False, "touchpad": False, "touchscreen": False}
 
-    def emit_socket2_policy(force: bool = False) -> None:
+    def emit_socket2_policy(force: bool = False, nonce: str = "") -> None:
         nonlocal policy_sig
         if not hyprland_bus:
             return
-        if not force:
-            kb_file = query_hyprland_option("input:kb_file")
-            if kb_file:
-                new_sig = f"kb_file:{kb_file}"
-            else:
-                kbds = query_hyprland_keyboards()
-                if not kbds:
-                    new_sig = "no_devices"
-                else:
-                    specs = sorted({
-                        (
-                            str(kb.get("rules") or "").strip(),
-                            str(kb.get("model") or "").strip(),
-                            str(kb.get("layout") or "").strip() or "us",
-                            str(kb.get("variant") or "").strip(),
-                            str(kb.get("options") or "").strip(),
-                        )
-                        for kb in kbds if isinstance(kb, dict)
-                    })
-                    new_sig = json.dumps(specs, separators=(",", ":"))
-            if new_sig == policy_sig:
-                return
-        policy, policy_sig = compute_socket2_safety_policy(xkb)
+        policy, new_sig = compute_socket2_safety_policy(xkb)
+        if not force and policy.get("safe") is True and new_sig and new_sig == policy_sig:
+            ack = {"type": "socket2_policy_ack", "safe": True, "sig": new_sig}
+            if nonce:
+                ack["nonce"] = nonce
+            emit(ack)
+            return
+        policy_sig = new_sig if (policy.get("safe") is True and new_sig) else ""
+        if nonce:
+            policy["nonce"] = nonce
         emit(policy)
 
     def reload_keymap() -> None:
@@ -1951,16 +2000,21 @@ def main() -> int:
             ctrl_buf.extend(chunk)
             while b"\n" in ctrl_buf:
                 idx = ctrl_buf.index(b"\n")
-                cmd = bytes(ctrl_buf[:idx]).strip().decode("utf-8", errors="ignore").lower()
+                raw_cmd = bytes(ctrl_buf[:idx]).strip().decode("utf-8", errors="ignore")
                 del ctrl_buf[:idx + 1]
+                cmd = raw_cmd.lower()
                 if cmd == "pause":
                     set_host_paused(True)
                 elif cmd == "resume":
                     set_host_paused(False)
                 elif cmd == "reload_keymap":
                     reload_keymap()
-                elif cmd == "check_policy" and hyprland_bus:
-                    emit_socket2_policy(force=False)
+                elif (cmd == "check_policy" or cmd.startswith("check_policy ")) and hyprland_bus:
+                    parts = raw_cmd.split(None, 1)
+                    nonce = parts[1].strip() if len(parts) > 1 else ""
+                    if nonce and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", nonce):
+                        nonce = ""
+                    emit_socket2_policy(force=False, nonce=nonce)
                 elif cmd.startswith("key ") and hyprland_bus and not host_paused:
                     parts = cmd.split()
                     if len(parts) >= 3:

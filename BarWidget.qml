@@ -38,8 +38,13 @@ BarWidget {
   property double luaGenCounter: 0
   property var socket2Policy: null
   property string socket2PolicyJson: ""
+  property string socket2PolicySig: ""
+  property string pendingPolicyNonce: ""
+  property string pendingPolicyOwner: ""
+  property double pendingPolicyGen: 0
+  property int policyNonceCounter: 0
   property bool socket2PolicyUnsafe: false
-  readonly property bool socket2PolicySafe: !!(root.socket2Policy && root.socket2Policy.safe === true)
+  readonly property bool socket2PolicySafe: !!(root.socket2Policy && root.socket2Policy.safe === true && root.socket2PolicySig !== "")
   readonly property int luaLeaseSeconds: 8
   property string lastLuaSig: ""
   property real lastLuaStamp: -1
@@ -112,7 +117,7 @@ BarWidget {
   readonly property bool useEvdevBackend: (root.wantsPrivateEvdev && (root.directEvdevAvailable || (root.helperInstalled && root.helperOptInActive)))
     || (!root.luaBusSupported && (root.directEvdevAvailable || (root.helperInstalled && root.helperOptInActive)))
   readonly property bool useHyprlandBus: root.luaBusSupported && !root.useEvdevBackend
-  readonly property bool wantLuaSub: root.primarySettled && root.casting && !root.effectivePaused && root.useHyprlandBus && !root.authCancelled && root.socket2PolicySafe
+  readonly property bool wantLuaSub: root.primarySettled && root.casting && !root.effectivePaused && root.useHyprlandBus && !root.authCancelled && root.socket2PolicySafe && readerProc.running
   readonly property bool mouseNeedsOptionalHelper: (root.wantsPrivateEvdev || root.socket2PolicyUnsafe) && root.useHyprlandBus && !root.directEvdevAvailable
   // Effective-XKB in-compositor filter + generation-fenced owner lease:
   // - Tables (ctrl, lalt, super, shift, bare, blocked_hold, block_ctrl_alt) are
@@ -443,6 +448,20 @@ BarWidget {
     if (root.minimalFontSize > maxFont) root.minimalFontSize = maxFont
   }
 
+  function clearSocket2Policy() {
+    root.socket2Policy = null
+    root.socket2PolicyJson = ""
+    root.socket2PolicySig = ""
+    root.pendingPolicyNonce = ""
+    root.pendingPolicyOwner = ""
+    root.pendingPolicyGen = 0
+  }
+
+  function nextPolicyNonce() {
+    root.policyNonceCounter++
+    return Date.now().toString(36) + "_" + root.policyNonceCounter.toString(36) + "_" + Math.floor(Math.random() * 1e6).toString(36)
+  }
+
   function newLuaOwnerToken() {
     return Date.now().toString(36) + "_" + Math.floor(Math.random() * 1e9).toString(36)
   }
@@ -486,6 +505,9 @@ BarWidget {
     const expr = buildLuaRegisterExpr(tok, gen, root.socket2Policy)
     if (!expr) return
     root.pendingLua = ""
+    root.pendingPolicyNonce = ""
+    root.pendingPolicyOwner = ""
+    root.pendingPolicyGen = 0
     root.luaOwnerToken = tok
     root.luaActiveGen = gen
     root.luaSubRegistered = true
@@ -719,25 +741,64 @@ BarWidget {
         if (!root.luaBusSupported && root.casting) root.casting = false
       } else {
         root.statusError = Model.sanitizeText(obj.detail || obj.reason || "Input reader error", 160)
+        if (root.useHyprlandBus) {
+          root.revokeLuaSub()
+          root.clearSocket2Policy()
+        }
         if (root.casting && obj.reason !== "no_devices") root.casting = false
       }
       return
     }
     if (obj.type === "socket2_policy") {
-      if (obj.safe === true) {
-        const nextJson = JSON.stringify(obj)
-        const changed = nextJson !== root.socket2PolicyJson
-        root.socket2Policy = obj
+      root.pendingPolicyNonce = ""
+      root.pendingPolicyOwner = ""
+      root.pendingPolicyGen = 0
+      const nextSig = typeof obj.sig === "string" ? obj.sig : ""
+      if (obj.safe === true && nextSig !== "") {
+        const comparable = Object.assign({}, obj)
+        delete comparable.nonce
+        const nextJson = JSON.stringify(comparable)
+        const changed = nextSig !== root.socket2PolicySig || nextJson !== root.socket2PolicyJson
+        const wasRegistered = root.luaSubRegistered
         root.socket2PolicyJson = nextJson
+        root.socket2PolicySig = nextSig
         root.socket2PolicyUnsafe = false
-        if (root.isPrimaryHost && root.wantLuaSub && (changed || !root.luaSubRegistered)) {
+        root.socket2Policy = obj
+        if (root.isPrimaryHost && root.wantLuaSub && (wasRegistered ? changed : !root.luaSubRegistered)) {
           registerLuaSubWithPolicy()
         }
       } else {
-        root.socket2Policy = null
-        root.socket2PolicyJson = ""
+        root.revokeLuaSub()
+        root.clearSocket2Policy()
         root.socket2PolicyUnsafe = true
-        revokeLuaSub()
+      }
+      return
+    }
+    if (obj.type === "socket2_policy_ack") {
+      if (obj.safe !== true) {
+        root.revokeLuaSub()
+        root.clearSocket2Policy()
+        root.socket2PolicyUnsafe = true
+        return
+      }
+      const ackNonce = typeof obj.nonce === "string" ? obj.nonce : ""
+      if (root.pendingPolicyNonce === "" || ackNonce !== root.pendingPolicyNonce) return
+      const ackSig = typeof obj.sig === "string" ? obj.sig : ""
+      const expectedOwner = root.pendingPolicyOwner
+      const expectedGen = root.pendingPolicyGen
+      root.pendingPolicyNonce = ""
+      root.pendingPolicyOwner = ""
+      root.pendingPolicyGen = 0
+      if (!root.socket2PolicySafe || root.socket2PolicySig === "" || ackSig !== root.socket2PolicySig) {
+        root.revokeLuaSub()
+        root.clearSocket2Policy()
+        root.socket2PolicyUnsafe = true
+        return
+      }
+      if (root.isPrimaryHost && root.wantLuaSub && root.luaSubRegistered
+          && root.luaOwnerToken !== "" && root.luaOwnerToken === expectedOwner
+          && root.luaActiveGen > 0 && root.luaActiveGen === expectedGen) {
+        root.applyLua(root.buildLuaRenewExpr(root.luaOwnerToken, root.luaActiveGen), true)
       }
       return
     }
@@ -808,8 +869,7 @@ BarWidget {
       primarySettleTimer.stop()
       luaLeaseTimer.stop()
       revokeLuaSub()
-      root.socket2Policy = null
-      root.socket2PolicyJson = ""
+      root.clearSocket2Policy()
       root.primarySettled = false
       root.pills = []
       root.ripples = []
@@ -841,6 +901,8 @@ BarWidget {
       root.readerRetryCooldown = false
       readerRestartTimer.stop()
     } else {
+      root.revokeLuaSub()
+      root.clearSocket2Policy()
       root.sessionAllowPkexec = false
       root.sessionStartPaused = false
       root.readerCommandRestarting = false
@@ -852,6 +914,8 @@ BarWidget {
 
   onReaderCommandChanged: {
     if (root.wantReader && readerProc.running) {
+      root.revokeLuaSub()
+      root.clearSocket2Policy()
       root.sessionStartPaused = root.effectivePaused
       root.readerRestartAttempts = 0
       root.readerCommandRestarting = true
@@ -914,19 +978,26 @@ BarWidget {
     onTriggered: root.readerRetryCooldown = false
   }
 
-  // Renews the Hyprland Lua listener lease and detects hotplugged per-device
-  // keyboard overrides only while casting is active on the zero-setup shortcut bus.
-  // Never queues stale renewals if hyprctl repl is already busy.
+  // Verifies attached keyboards via the reader before renewing the Hyprland Lua
+  // listener lease. Never renews from cached policy; if a prior check_policy
+  // went unanswered or the policy changed/failed, revokes or re-registers.
   Timer {
     id: luaLeaseTimer
     interval: 3000
     repeat: true
     running: root.isPrimaryHost && root.wantLuaSub && root.luaSubRegistered && root.luaOwnerToken !== ""
     onTriggered: {
-      if (root.wantLuaSub && root.luaOwnerToken !== "" && root.luaActiveGen > 0) {
-        root.applyLua(root.buildLuaRenewExpr(root.luaOwnerToken, root.luaActiveGen), true)
-        root.sendReaderControl("check_policy")
+      if (!root.wantLuaSub || root.luaOwnerToken === "" || root.luaActiveGen <= 0 || root.socket2PolicySig === "") return
+      if (root.pendingPolicyNonce !== "") {
+        root.revokeLuaSub()
+        root.clearSocket2Policy()
+        return
       }
+      const nonce = root.nextPolicyNonce()
+      root.pendingPolicyNonce = nonce
+      root.pendingPolicyOwner = root.luaOwnerToken
+      root.pendingPolicyGen = root.luaActiveGen
+      root.sendReaderControl("check_policy " + nonce)
     }
   }
 
@@ -946,6 +1017,8 @@ BarWidget {
     }
     onExited: function() {
       root.terminalAuthPaused = false
+      root.revokeLuaSub()
+      root.clearSocket2Policy()
       if (root.readerCommandRestarting) {
         Qt.callLater(function() {
           if (root) root.readerCommandRestarting = false
@@ -999,8 +1072,7 @@ BarWidget {
       if (!event) return
       if (event.name === "configreloaded" || event.name === "activelayout") {
         root.revokeLuaSub()
-        root.socket2Policy = null
-        root.socket2PolicyJson = ""
+        root.clearSocket2Policy()
         root.sendReaderControl("reload_keymap")
         return
       }
