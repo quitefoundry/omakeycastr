@@ -1517,12 +1517,18 @@ def main() -> int:
     fifo_path = ""
     fifo_rfd = -1
     fifo_hs = ""
+    fifo_owner_tok = ""
+    fifo_owner_gen = 0
+    fifo_last_seq = 0
     fifo_ready = False
     fifo_created_at = 0.0
     fifo_buf = bytearray()
     last_bus_sig = ""
     last_bus_stamp = -1
     last_bus_at = 0.0
+
+    F_GETPIPE_SZ = 1032
+    MIN_PIPE_SZ = 16384
 
     def unlink_private_fifo_path() -> None:
         nonlocal fifo_dir, fifo_path
@@ -1540,7 +1546,7 @@ def main() -> int:
             fifo_dir = ""
 
     def close_private_fifo() -> None:
-        nonlocal fifo_rfd, fifo_hs, fifo_ready, fifo_created_at
+        nonlocal fifo_rfd, fifo_hs, fifo_owner_tok, fifo_owner_gen, fifo_last_seq, fifo_ready, fifo_created_at
         unlink_private_fifo_path()
         if fifo_rfd >= 0:
             try:
@@ -1549,12 +1555,15 @@ def main() -> int:
                 pass
             fifo_rfd = -1
         fifo_hs = ""
+        fifo_owner_tok = ""
+        fifo_owner_gen = 0
+        fifo_last_seq = 0
         fifo_ready = False
         fifo_created_at = 0.0
         fifo_buf.clear()
 
     def open_private_fifo() -> tuple[str, str] | None:
-        nonlocal fifo_dir, fifo_path, fifo_rfd, fifo_hs, fifo_ready, fifo_created_at
+        nonlocal fifo_dir, fifo_path, fifo_rfd, fifo_hs, fifo_owner_tok, fifo_owner_gen, fifo_last_seq, fifo_ready, fifo_created_at
         close_private_fifo()
         xdg = os.environ.get("XDG_RUNTIME_DIR", "")
         if not xdg or not xdg.startswith("/"):
@@ -1574,6 +1583,9 @@ def main() -> int:
             st_f = os.fstat(rfd)
             if not stat.S_ISFIFO(st_f.st_mode) or st_f.st_uid != os.getuid() or (st_f.st_mode & 0o077):
                 raise OSError("FIFO verification failed")
+            pipe_sz = fcntl.fcntl(rfd, F_GETPIPE_SZ)
+            if pipe_sz < MIN_PIPE_SZ:
+                raise OSError("FIFO pipe buffer too small")
             hs = secrets.token_hex(16)
         except OSError:
             if rfd >= 0:
@@ -1596,6 +1608,9 @@ def main() -> int:
         fifo_path = tmp_path
         fifo_rfd = rfd
         fifo_hs = hs
+        fifo_owner_tok = ""
+        fifo_owner_gen = 0
+        fifo_last_seq = 0
         fifo_ready = False
         fifo_created_at = time.monotonic()
         fifo_buf.clear()
@@ -2101,10 +2116,35 @@ def main() -> int:
                 return False
         return True
 
+    def send_fifo_ack(tok: str, gen: int, seq: int, hs_acked: bool) -> bool:
+        nonlocal sock_path
+        if not tok or gen <= 0:
+            return False
+        if not sock_path:
+            sock_path = hyprland_socket_path()
+        if not sock_path:
+            return True
+        hs_lit = "true" if hs_acked else "false"
+        cmd = (
+            f'repl if OMAKEYCASTR_ACK then return OMAKEYCASTR_ACK("{tok}",{gen},{seq},{hs_lit}) end return false'
+        ).encode("utf-8")
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(0.04)
+                s.connect(sock_path)
+                s.sendall(cmd)
+                resp = s.recv(128).strip()
+            return resp != b"false"
+        except OSError:
+            return True
+
     def drain_private_fifo() -> None:
-        nonlocal fifo_ready, policy_sig, last_bus_sig, last_bus_stamp, last_bus_at
+        nonlocal fifo_ready, fifo_owner_tok, fifo_owner_gen, fifo_last_seq
+        nonlocal policy_sig, last_bus_sig, last_bus_stamp, last_bus_at
         if fifo_rfd < 0:
             return
+        hs_just_acked = False
+        drained_any = False
         while True:
             try:
                 chunk = os.read(fifo_rfd, 1024)
@@ -2117,6 +2157,8 @@ def main() -> int:
                 return
             if not chunk:
                 close_private_fifo()
+                policy_sig = ""
+                emit({"type": "socket2_policy", "safe": False, "reason": "private_transport_closed"})
                 return
             fifo_buf.extend(chunk)
             if len(fifo_buf) > 4096:
@@ -2133,30 +2175,37 @@ def main() -> int:
                 if not fifo_ready:
                     parts = line.split(",")
                     if (
-                        len(parts) == 3
+                        len(parts) == 4
                         and parts[0] == "R"
                         and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", parts[1])
-                        and secrets.compare_digest(parts[2], fifo_hs)
+                        and re.fullmatch(r"[1-9][0-9]{0,18}", parts[2])
+                        and secrets.compare_digest(parts[3], fifo_hs)
                     ):
+                        fifo_owner_tok = parts[1]
+                        fifo_owner_gen = int(parts[2])
                         fifo_ready = True
+                        hs_just_acked = True
                         unlink_private_fifo_path()
                         continue
                     close_private_fifo()
                     policy_sig = ""
                     emit({"type": "socket2_policy", "safe": False, "reason": "transport_handshake_failed"})
                     return
-                if host_paused:
-                    continue
                 parts = line.split(",")
-                if len(parts) != 3:
+                if len(parts) != 4:
                     continue
                 try:
-                    kc = int(parts[0])
-                    st = int(parts[1])
-                    stamp = int(parts[2])
+                    seq = int(parts[0])
+                    kc = int(parts[1])
+                    st = int(parts[2])
+                    stamp = int(parts[3])
                 except ValueError:
                     continue
-                if kc <= 8 or kc >= 0x300 + 8 or st not in (0, 1, 2) or stamp < 0:
+                if seq <= fifo_last_seq or kc <= 8 or kc >= 0x300 + 8 or st not in (0, 1, 2) or stamp < 0:
+                    continue
+                fifo_last_seq = seq
+                drained_any = True
+                if host_paused:
                     continue
                 ev_code = kc - 8
                 now_mono = time.monotonic()
@@ -2170,6 +2219,11 @@ def main() -> int:
                 if dup:
                     continue
                 process_event(bus_info, 1, EV_KEY, ev_code, st, now_mono)
+        if fifo_ready and (hs_just_acked or drained_any):
+            if not send_fifo_ack(fifo_owner_tok, fifo_owner_gen, fifo_last_seq, hs_just_acked):
+                close_private_fifo()
+                policy_sig = ""
+                emit({"type": "socket2_policy", "safe": False, "reason": "private_transport_closed"})
 
     def drain_control_stdin() -> bool:
         nonlocal running

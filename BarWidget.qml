@@ -211,15 +211,21 @@ BarWidget {
       + 'end '
       + 'if OMAKEYCASTR_SUB then OMAKEYCASTR_SUB:remove() OMAKEYCASTR_SUB = nil end '
       + 'if OMAKEYCASTR_F then pcall(function() OMAKEYCASTR_F:close() end) OMAKEYCASTR_F = nil end '
+      + 'OMAKEYCASTR_ACK = nil '
       + 'local F = io.open(FIFO, "r+") '
       + 'if not F then OMAKEYCASTR_OWNER = nil OMAKEYCASTR_EXP = 0 return end '
-      + 'F:setvbuf("line") '
-      + 'local okh = F:write("R," .. TOK .. "," .. HS .. "\\n") '
-      + 'if not okh or not F:flush() then pcall(function() F:close() end) OMAKEYCASTR_OWNER = nil OMAKEYCASTR_EXP = 0 return end '
+      + 'F:setvbuf("no") '
+      + 'local HLINE = "R," .. TOK .. "," .. tostring(GEN) .. "," .. HS .. "\\n" '
+      + 'if #HLINE > 128 then pcall(function() F:close() end) OMAKEYCASTR_OWNER = nil OMAKEYCASTR_EXP = 0 return end '
+      + 'local okh = F:write(HLINE) '
+      + 'if not okh then pcall(function() F:close() end) OMAKEYCASTR_OWNER = nil OMAKEYCASTR_EXP = 0 return end '
       + 'OMAKEYCASTR_F = F '
       + 'OMAKEYCASTR_OWNER = TOK '
       + 'OMAKEYCASTR_GEN = GEN '
       + 'OMAKEYCASTR_EXP = math.min(CEXP, os.time() + ' + ttl + ') '
+      + 'local MAX_EVENTS = 128 local MAX_BYTES = 3072 '
+      + 'local HS_LEN = #HLINE local HS_ACKED = false '
+      + 'local SENT_SEQ = 0 local ACKED_SEQ = 0 local INFLIGHT_BYTES = HS_LEN local SENT_LEN = {} '
       + 'local CTL = ' + ctrlSet + ' local LA = ' + laltSet + ' local SUP = ' + superSet + ' '
       + 'local CM = ' + cmdSet + ' local SH = ' + shiftSet + ' local AL = ' + bareSet + ' '
       + 'local BSET = ' + blockedSet + ' local BH = ' + blockedInit + ' local BLOCK_CA = ' + blockCA + ' '
@@ -231,7 +237,15 @@ BarWidget {
       + 'local function drop_sub() if OMAKEYCASTR_OWNER == TOK and OMAKEYCASTR_GEN == GEN then '
       + 'revoke_tok(TOK) if OMAKEYCASTR_SUB then OMAKEYCASTR_SUB:remove() OMAKEYCASTR_SUB = nil end '
       + 'if OMAKEYCASTR_F then pcall(function() OMAKEYCASTR_F:close() end) OMAKEYCASTR_F = nil end '
-      + 'OMAKEYCASTR_OWNER = nil OMAKEYCASTR_EXP = 0 end end '
+      + 'OMAKEYCASTR_ACK = nil OMAKEYCASTR_OWNER = nil OMAKEYCASTR_EXP = 0 end end '
+      + 'OMAKEYCASTR_ACK = function(atk, agen, aseq, ah) '
+      + 'if OMAKEYCASTR_REVOKED[TOK] or OMAKEYCASTR_OWNER ~= TOK or OMAKEYCASTR_GEN ~= GEN or OMAKEYCASTR_F ~= F then return false end '
+      + 'if atk ~= TOK or agen ~= GEN or os.time() >= (OMAKEYCASTR_EXP or 0) then return false end '
+      + 'if ah and not HS_ACKED then HS_ACKED = true INFLIGHT_BYTES = INFLIGHT_BYTES - HS_LEN if INFLIGHT_BYTES < 0 then INFLIGHT_BYTES = 0 end end '
+      + 'if type(aseq) == "number" and aseq == math.floor(aseq) and aseq > ACKED_SEQ and aseq <= SENT_SEQ then '
+      + 'for i = ACKED_SEQ + 1, aseq do local ln = SENT_LEN[i] if ln then INFLIGHT_BYTES = INFLIGHT_BYTES - ln SENT_LEN[i] = nil end end '
+      + 'ACKED_SEQ = aseq if INFLIGHT_BYTES < 0 then INFLIGHT_BYTES = 0 end end '
+      + 'return true end '
       + 'local function alive() '
       + 'if OMAKEYCASTR_REVOKED[TOK] or OMAKEYCASTR_OWNER ~= TOK or OMAKEYCASTR_GEN ~= GEN or OMAKEYCASTR_F ~= F or os.time() >= (OMAKEYCASTR_EXP or 0) then '
       + 'drop_sub() return false end return true end '
@@ -250,8 +264,12 @@ BarWidget {
       + 'return true end '
       + 'local function em(kc, st, t) '
       + 'if not F or OMAKEYCASTR_F ~= F then drop_sub() return end '
-      + 'local okw = F:write(kc .. "," .. st .. "," .. t .. "\\n") '
-      + 'if not okw or not F:flush() then drop_sub() end end '
+      + 'local nseq = SENT_SEQ + 1 '
+      + 'local msg = tostring(nseq) .. "," .. tostring(kc) .. "," .. tostring(st) .. "," .. tostring(t) .. "\\n" '
+      + 'if #msg > 48 or (SENT_SEQ - ACKED_SEQ) >= MAX_EVENTS or (INFLIGHT_BYTES + #msg) > MAX_BYTES then drop_sub() return end '
+      + 'SENT_SEQ = nseq SENT_LEN[nseq] = #msg INFLIGHT_BYTES = INFLIGHT_BYTES + #msg '
+      + 'local okw = F:write(msg) '
+      + 'if not okw then drop_sub() end end '
       + 'local function arm() if type(hl.timer) ~= "function" then return end '
       + 'OMAKEYCASTR_TMR = hl.timer(function() '
       + 'OMAKEYCASTR_TMR = nil '
@@ -305,7 +323,7 @@ BarWidget {
       + luaRevokeSnippet("TOK")
       + 'if OMAKEYCASTR_SUB then OMAKEYCASTR_SUB:remove() OMAKEYCASTR_SUB = nil end '
       + 'if OMAKEYCASTR_F then pcall(function() OMAKEYCASTR_F:close() end) OMAKEYCASTR_F = nil end '
-      + 'OMAKEYCASTR_OWNER = nil OMAKEYCASTR_EXP = 0 end'
+      + 'OMAKEYCASTR_ACK = nil OMAKEYCASTR_OWNER = nil OMAKEYCASTR_EXP = 0 end'
     )
   }
   function buildLuaUnregisterExpr(ownerToken, gen) {
@@ -318,7 +336,7 @@ BarWidget {
       + 'if OMAKEYCASTR_OWNER == TOK or (OMAKEYCASTR_SUB and os.time() >= (OMAKEYCASTR_EXP or 0)) then '
       + 'if OMAKEYCASTR_SUB then OMAKEYCASTR_SUB:remove() OMAKEYCASTR_SUB = nil end '
       + 'if OMAKEYCASTR_F then pcall(function() OMAKEYCASTR_F:close() end) OMAKEYCASTR_F = nil end '
-      + 'OMAKEYCASTR_OWNER = nil OMAKEYCASTR_EXP = 0 end'
+      + 'OMAKEYCASTR_ACK = nil OMAKEYCASTR_OWNER = nil OMAKEYCASTR_EXP = 0 end'
     )
   }
   readonly property bool wantReader: root.primarySettled && root.casting && !root.sessionLocked && !root.authCancelled && (root.useHyprlandBus || !root.helperMissing)
@@ -783,7 +801,7 @@ BarWidget {
       } else {
         root.revokeLuaSub()
         root.clearSocket2Policy()
-        root.socket2PolicyUnsafe = true
+        if (obj.reason !== "private_transport_closed") root.socket2PolicyUnsafe = true
       }
       return
     }
