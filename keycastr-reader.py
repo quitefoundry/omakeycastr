@@ -368,6 +368,36 @@ def load_libs():
     xkb.xkb_state_key_get_one_sym.restype = ctypes.c_uint32
     xkb.xkb_keysym_get_name.argtypes = [ctypes.c_uint32, ctypes.c_char_p, ctypes.c_size_t]
     xkb.xkb_keysym_get_name.restype = ctypes.c_int
+    xkb.xkb_keymap_min_keycode.argtypes = [ctypes.c_void_p]
+    xkb.xkb_keymap_min_keycode.restype = ctypes.c_uint32
+    xkb.xkb_keymap_max_keycode.argtypes = [ctypes.c_void_p]
+    xkb.xkb_keymap_max_keycode.restype = ctypes.c_uint32
+    xkb.xkb_keymap_num_layouts.argtypes = [ctypes.c_void_p]
+    xkb.xkb_keymap_num_layouts.restype = ctypes.c_uint32
+    xkb.xkb_keymap_layout_get_name.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    xkb.xkb_keymap_layout_get_name.restype = ctypes.c_char_p
+    xkb.xkb_keymap_num_layouts_for_key.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    xkb.xkb_keymap_num_layouts_for_key.restype = ctypes.c_uint32
+    xkb.xkb_keymap_num_levels_for_key.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32]
+    xkb.xkb_keymap_num_levels_for_key.restype = ctypes.c_uint32
+    xkb.xkb_keymap_key_get_syms_by_level.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_uint32)),
+    ]
+    xkb.xkb_keymap_key_get_syms_by_level.restype = ctypes.c_int
+    xkb.xkb_state_update_mask.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+    ]
+    xkb.xkb_state_update_mask.restype = ctypes.c_uint
 
     return evdev, xkb
 
@@ -653,6 +683,316 @@ def query_hyprland_option(option: str) -> str:
     except Exception:
         pass
     return ""
+
+
+SAFE_BARE_COMMAND_KEYSYMS = {
+    "Escape",
+    "Print",
+    "XF86AudioRaiseVolume",
+    "XF86AudioLowerVolume",
+    "XF86AudioMute",
+    "XF86AudioMicMute",
+    "XF86AudioPlay",
+    "XF86AudioPause",
+    "XF86AudioNext",
+    "XF86AudioPrev",
+    "XF86AudioStop",
+    "XF86MonBrightnessUp",
+    "XF86MonBrightnessDown",
+    "XF86KbdBrightnessUp",
+    "XF86KbdBrightnessDown",
+    "XF86KbdLightOnOff",
+    "XF86Display",
+    "XF86WebCam",
+    "XF86RFKill",
+    "XF86WLAN",
+    "XF86Bluetooth",
+    "XF86TouchpadToggle",
+    "XF86TouchpadOn",
+    "XF86TouchpadOff",
+    "XF86Fn",
+    "XF86Fn_Esc",
+} | {f"F{i}" for i in range(1, 25)} | {f"XF86Switch_VT_{i}" for i in range(1, 13)}
+
+TEXT_ALTERING_KEYSYMS = {
+    "ISO_Level3_Shift", "ISO_Level3_Latch", "ISO_Level3_Lock",
+    "ISO_Level5_Shift", "ISO_Level5_Latch", "ISO_Level5_Lock",
+    "Mode_switch", "Multi_key",
+    "ISO_Next_Group", "ISO_Prev_Group", "ISO_First_Group", "ISO_Last_Group",
+    "ISO_Group_Shift", "ISO_Group_Latch", "ISO_Group_Lock",
+    "ISO_Next_Group_Lock", "ISO_Prev_Group_Lock",
+    "Alt_R", "Meta_R",
+}
+
+CTRL_SYMS = {"Control_L", "Control_R"}
+LALT_SYMS = {"Alt_L"}
+SUPER_SYMS = {"Super_L", "Super_R"}
+SHIFT_SYMS = {"Shift_L", "Shift_R"}
+BENIGN_MOD_ALIASES = {"NoSymbol", "Meta_L", "Hyper_L", "Hyper_R"}
+
+
+def query_hyprland_keyboards() -> list[dict] | None:
+    try:
+        proc = subprocess.run(
+            ["hyprctl", "devices", "-j"],
+            capture_output=True,
+            text=True,
+            timeout=0.5,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return None
+        data = json.loads(proc.stdout)
+        kbds = data.get("keyboards")
+        return kbds if isinstance(kbds, list) else None
+    except Exception:
+        return None
+
+
+def _is_printable_utf8(text: str) -> bool:
+    return bool(text) and all(ord(ch) >= 32 and ord(ch) != 127 for ch in text)
+
+
+def _syms_for_level(xkb, keymap, kc: int, layout_idx: int, level_idx: int, buf) -> list[str]:
+    syms_ptr = ctypes.POINTER(ctypes.c_uint32)()
+    count = xkb.xkb_keymap_key_get_syms_by_level(keymap, kc, layout_idx, level_idx, ctypes.byref(syms_ptr))
+    out: list[str] = []
+    for i in range(max(0, count)):
+        xkb.xkb_keysym_get_name(syms_ptr[i], buf, 64)
+        name = buf.value.decode("utf-8", errors="replace")
+        if name:
+            out.append(name)
+    return out
+
+
+def analyze_keymap_safety(xkb, keymap) -> dict | None:
+    """Compute per-keycode safety sets directly from a compiled xkb_keymap."""
+    num_layouts = xkb.xkb_keymap_num_layouts(keymap)
+    if num_layouts <= 0:
+        return None
+    min_kc = xkb.xkb_keymap_min_keycode(keymap)
+    max_kc = xkb.xkb_keymap_max_keycode(keymap)
+    if max_kc < min_kc or (max_kc - min_kc) > 2048:
+        return None
+
+    name_buf = ctypes.create_string_buffer(64)
+    utf_buf = ctypes.create_string_buffer(32)
+
+    layout_names: list[str] = []
+    for g in range(num_layouts):
+        raw_name = xkb.xkb_keymap_layout_get_name(keymap, g)
+        layout_names.append(raw_name.decode("utf-8", errors="replace") if raw_name else "")
+
+    ctrl_kcs: set[int] = set()
+    lalt_kcs: set[int] = set()
+    super_kcs: set[int] = set()
+    shift_kcs: set[int] = set()
+    bare_kcs: set[int] = set()
+    blocked_hold_kcs: set[int] = set()
+    has_text_level3_or_5 = False
+
+    # First pass: inspect every keysym at every layout & level of every keycode.
+    key_classes: dict[int, set[str]] = {}
+    for kc in range(min_kc, max_kc + 1):
+        n_lay = xkb.xkb_keymap_num_layouts_for_key(keymap, kc)
+        if n_lay <= 0:
+            continue
+        classes: set[str] = set()
+        saw_text_altering = False
+        all_levels_bare_safe = True
+        for g in range(n_lay):
+            n_lvl = xkb.xkb_keymap_num_levels_for_key(keymap, kc, g)
+            if n_lvl <= 0:
+                all_levels_bare_safe = False
+                continue
+            for lvl in range(n_lvl):
+                syms = _syms_for_level(xkb, keymap, kc, g, lvl, name_buf)
+                if not syms:
+                    continue
+                for sym in syms:
+                    if sym in TEXT_ALTERING_KEYSYMS or sym.startswith("dead_"):
+                        saw_text_altering = True
+                    if lvl >= 2 and sym not in SAFE_BARE_COMMAND_KEYSYMS and sym not in BENIGN_MOD_ALIASES and sym not in CTRL_SYMS and sym not in LALT_SYMS and sym not in SUPER_SYMS and sym not in SHIFT_SYMS and sym not in TEXT_ALTERING_KEYSYMS:
+                        # A key actually defines a level >= 3 symbol (e.g. AltGr/@/€/dead key).
+                        has_text_level3_or_5 = True
+                    if sym in CTRL_SYMS:
+                        classes.add("ctrl")
+                    elif sym in LALT_SYMS:
+                        classes.add("lalt")
+                    elif sym in SUPER_SYMS:
+                        classes.add("super")
+                    elif sym in SHIFT_SYMS:
+                        classes.add("shift")
+                    elif sym in BENIGN_MOD_ALIASES:
+                        pass
+                    else:
+                        classes.add("other")
+                    if sym not in SAFE_BARE_COMMAND_KEYSYMS and sym != "NoSymbol":
+                        all_levels_bare_safe = False
+        if saw_text_altering:
+            blocked_hold_kcs.add(kc)
+            continue
+        if classes == {"ctrl"}:
+            ctrl_kcs.add(kc)
+        elif classes == {"lalt"}:
+            lalt_kcs.add(kc)
+        elif classes == {"super"}:
+            super_kcs.add(kc)
+        elif classes == {"shift"}:
+            shift_kcs.add(kc)
+        elif len(classes & {"ctrl", "lalt", "super", "shift"}) > 0:
+            # Hybrid/ambiguous modifier mapping -> never emit as shortcut mod, suppress while held.
+            blocked_hold_kcs.add(kc)
+        elif all_levels_bare_safe and "other" in classes:
+            bare_kcs.add(kc)
+        key_classes[kc] = classes
+
+    # Second pass: verify candidate shortcut modifiers and bare keys do not produce printable UTF-8 text.
+    candidate_mods = ctrl_kcs | lalt_kcs | super_kcs
+    for g in range(num_layouts):
+        base_st = xkb.xkb_state_new(keymap)
+        if not base_st:
+            return None
+        try:
+            xkb.xkb_state_update_mask(base_st, 0, 0, 0, 0, 0, g)
+            bare_utf: dict[int, str] = {}
+            for kc in range(min_kc, max_kc + 1):
+                ln = xkb.xkb_state_key_get_utf8(base_st, kc, utf_buf, 32)
+                u = utf_buf.value[:max(0, ln)].decode("utf-8", errors="replace")
+                bare_utf[kc] = u
+                if kc in bare_kcs and _is_printable_utf8(u):
+                    bare_kcs.discard(kc)
+        finally:
+            xkb.xkb_state_unref(base_st)
+
+        for m_kc in list(candidate_mods):
+            st = xkb.xkb_state_new(keymap)
+            if not st:
+                return None
+            try:
+                xkb.xkb_state_update_mask(st, 0, 0, 0, 0, 0, g)
+                xkb.xkb_state_update_key(st, m_kc, XKB_KEY_DOWN)
+                produces_text = False
+                for k_kc in range(min_kc, max_kc + 1):
+                    if k_kc == m_kc:
+                        continue
+                    ln = xkb.xkb_state_key_get_utf8(st, k_kc, utf_buf, 32)
+                    u_with = utf_buf.value[:max(0, ln)].decode("utf-8", errors="replace")
+                    if _is_printable_utf8(u_with) and u_with != bare_utf.get(k_kc, ""):
+                        produces_text = True
+                        break
+                if produces_text:
+                    ctrl_kcs.discard(m_kc)
+                    lalt_kcs.discard(m_kc)
+                    super_kcs.discard(m_kc)
+                    candidate_mods.discard(m_kc)
+                    blocked_hold_kcs.add(m_kc)
+            finally:
+                xkb.xkb_state_unref(st)
+
+    non_us = num_layouts > 1 or any("English (US)" not in n for n in layout_names)
+    return {
+        "ctrl": ctrl_kcs,
+        "lalt": lalt_kcs,
+        "super": super_kcs,
+        "shift": shift_kcs,
+        "bare": bare_kcs,
+        "blocked_hold": blocked_hold_kcs,
+        "block_ctrl_alt": bool(non_us or has_text_level3_or_5),
+    }
+
+
+def compute_socket2_safety_policy(xkb) -> tuple[dict, str]:
+    """Compute intersection of safe shortcut keycodes across ALL attached Hyprland keyboards."""
+    kb_file = query_hyprland_option("input:kb_file")
+    if kb_file:
+        return ({"type": "socket2_policy", "safe": False, "reason": "custom_kb_file"}, f"kb_file:{kb_file}")
+
+    keyboards = query_hyprland_keyboards()
+    if not keyboards:
+        return ({"type": "socket2_policy", "safe": False, "reason": "devices_unavailable"}, "no_devices")
+
+    specs: set[tuple[str, str, str, str, str]] = set()
+    for kb in keyboards:
+        if not isinstance(kb, dict):
+            return ({"type": "socket2_policy", "safe": False, "reason": "invalid_device_entry"}, "invalid")
+        rules = str(kb.get("rules") or "").strip()
+        model = str(kb.get("model") or "").strip()
+        layout = str(kb.get("layout") or "").strip() or "us"
+        variant = str(kb.get("variant") or "").strip()
+        options = str(kb.get("options") or "").strip()
+        specs.add((rules, model, layout, variant, options))
+
+    sig = json.dumps(sorted(specs), separators=(",", ":"))
+    ctx = xkb.xkb_context_new(0)
+    if not ctx:
+        return ({"type": "socket2_policy", "safe": False, "reason": "xkb_context_failed"}, sig)
+
+    ctrl_all: set[int] | None = None
+    lalt_all: set[int] | None = None
+    super_all: set[int] | None = None
+    shift_all: set[int] | None = None
+    bare_all: set[int] | None = None
+    blocked_union: set[int] = set()
+    block_ctrl_alt = False
+
+    try:
+        for rules, model, layout, variant, options in sorted(specs):
+            names = XkbRuleNames(
+                rules.encode("utf-8") if rules else None,
+                model.encode("utf-8") if model else None,
+                layout.encode("utf-8"),
+                variant.encode("utf-8") if variant else None,
+                options.encode("utf-8") if options else None,
+            )
+            keymap = xkb.xkb_keymap_new_from_names(ctx, ctypes.byref(names), 0)
+            if not keymap:
+                return ({"type": "socket2_policy", "safe": False, "reason": "keymap_compile_failed"}, sig)
+            try:
+                res = analyze_keymap_safety(xkb, keymap)
+            finally:
+                xkb.xkb_keymap_unref(keymap)
+            if res is None:
+                return ({"type": "socket2_policy", "safe": False, "reason": "keymap_analysis_failed"}, sig)
+            if ctrl_all is None:
+                ctrl_all = set(res["ctrl"])
+                lalt_all = set(res["lalt"])
+                super_all = set(res["super"])
+                shift_all = set(res["shift"])
+                bare_all = set(res["bare"])
+            else:
+                ctrl_all &= res["ctrl"]
+                lalt_all &= res["lalt"]
+                super_all &= res["super"]
+                shift_all &= res["shift"]
+                bare_all &= res["bare"]
+            blocked_union |= res["blocked_hold"]
+            block_ctrl_alt = block_ctrl_alt or res["block_ctrl_alt"]
+    finally:
+        xkb.xkb_context_unref(ctx)
+
+    # Always keep Right Alt (xkb 108 / evdev 100) out of shortcut mods and in blocked_hold.
+    safe_ctrl = sorted((ctrl_all or set()) - blocked_union - {108})
+    safe_lalt = sorted((lalt_all or set()) - blocked_union - {108})
+    safe_super = sorted((super_all or set()) - blocked_union - {108})
+    safe_shift = sorted((shift_all or set()) - blocked_union - {108})
+    safe_bare = sorted((bare_all or set()) - blocked_union - {108})
+    blocked_hold = sorted(blocked_union | {108})
+
+    return (
+        {
+            "type": "socket2_policy",
+            "safe": True,
+            "ctrl": safe_ctrl,
+            "lalt": safe_lalt,
+            "super": safe_super,
+            "shift": safe_shift,
+            "blocked_hold": blocked_hold,
+            "bare": safe_bare,
+            "block_ctrl_alt": block_ctrl_alt,
+        },
+        sig,
+    )
 
 
 def build_xkb_state(xkb):
@@ -1109,6 +1449,7 @@ def main() -> int:
             xkb.xkb_context_unref(ctx)
         return 0
 
+    policy_sig = ""
     if hyprland_bus:
         emit({
             "type": "status",
@@ -1119,6 +1460,8 @@ def main() -> int:
             "evdevAvailable": False,
             "helperInstalled": helper_ok,
         })
+        policy, policy_sig = compute_socket2_safety_policy(xkb)
+        emit(policy)
     elif not use_helper:
         if host_paused:
             close_direct_devices(devices, probed_paths)
@@ -1270,6 +1613,35 @@ def main() -> int:
 
     bus_info = {"mouse": False, "touchpad": False, "touchscreen": False}
 
+    def emit_socket2_policy(force: bool = False) -> None:
+        nonlocal policy_sig
+        if not hyprland_bus:
+            return
+        if not force:
+            kb_file = query_hyprland_option("input:kb_file")
+            if kb_file:
+                new_sig = f"kb_file:{kb_file}"
+            else:
+                kbds = query_hyprland_keyboards()
+                if not kbds:
+                    new_sig = "no_devices"
+                else:
+                    specs = sorted({
+                        (
+                            str(kb.get("rules") or "").strip(),
+                            str(kb.get("model") or "").strip(),
+                            str(kb.get("layout") or "").strip() or "us",
+                            str(kb.get("variant") or "").strip(),
+                            str(kb.get("options") or "").strip(),
+                        )
+                        for kb in kbds if isinstance(kb, dict)
+                    })
+                    new_sig = json.dumps(specs, separators=(",", ":"))
+            if new_sig == policy_sig:
+                return
+        policy, policy_sig = compute_socket2_safety_policy(xkb)
+        emit(policy)
+
     def reload_keymap() -> None:
         nonlocal ctx, keymap, xkb_state, base_xkb_state, layout
         new_ctx, new_km, new_st, new_bst, new_layout = build_xkb_state(xkb)
@@ -1291,6 +1663,7 @@ def main() -> int:
                 "layout": layout,
                 "mode": "hyprland-bus" if hyprland_bus else ("pkexec" if use_helper else "direct"),
             })
+        emit_socket2_policy(force=True)
 
     def process_event(info: dict, src_key: int, ev_type: int, code: int, value: int, now_mono: float) -> None:
         nonlocal sock_path, last_auth_check_mono, last_mods, enter_grace_until
@@ -1586,6 +1959,8 @@ def main() -> int:
                     set_host_paused(False)
                 elif cmd == "reload_keymap":
                     reload_keymap()
+                elif cmd == "check_policy" and hyprland_bus:
+                    emit_socket2_policy(force=False)
                 elif cmd.startswith("key ") and hyprland_bus and not host_paused:
                     parts = cmd.split()
                     if len(parts) >= 3:
