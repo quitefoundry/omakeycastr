@@ -33,6 +33,8 @@ BarWidget {
   property bool sessionStartPaused: false
   property string readerMode: ""
   property string pendingLua: ""
+  property string luaOwnerToken: ""
+  readonly property int luaLeaseSeconds: 8
   property string lastLuaSig: ""
   property real lastLuaStamp: -1
   property real lastLuaAt: 0
@@ -106,58 +108,110 @@ BarWidget {
   readonly property bool useHyprlandBus: root.luaBusSupported && !root.useEvdevBackend
   readonly property bool wantLuaSub: root.primarySettled && root.casting && !root.effectivePaused && root.useHyprlandBus && !root.authCancelled
   readonly property bool mouseNeedsOptionalHelper: root.wantsPrivateEvdev && root.useHyprlandBus && !root.directEvdevAvailable
+  // Strict in-compositor filter + owner-leased lifetime:
+  // - Never broadcasts bare typing, Shift+char, Right Alt (AltGr/ISO_Level3_Shift),
+  //   text-producing lv3/lv5/compose modifier remaps, Ctrl+Alt on non-US/intl/lv3
+  //   layouts, empty focus, or sensitive-window input to Hyprland's shared socket2.
+  // - Binds the subscription to an owner token + wall-clock lease (OMAKEYCASTR_EXP)
+  //   renewed by QML and enforced both on every keypress and via an hl.timer oneshot
+  //   watchdog so a shell crash or host handoff expires the listener automatically.
   readonly property string luaEventName: "omakeycastr"
-  // Strict in-compositor filter: never broadcasts bare typing, Shift+char, or
-  // sensitive-window input to Hyprland's shared socket2 IPC stream. Only
-  // Super/Ctrl/Alt chords and non-typing command/media keys are ever emitted;
-  // full typing and mouse/touch use the private evdev pipe backend.
-  readonly property string luaRegisterExpr:
-    'if OMAKEYCASTR_SUB then OMAKEYCASTR_SUB:remove() OMAKEYCASTR_SUB = nil end '
-    + 'local M = {[29]=hl.is_key_down(37),[97]=hl.is_key_down(105),[56]=hl.is_key_down(64),[100]=hl.is_key_down(108),'
-    + '[125]=hl.is_key_down(133),[126]=hl.is_key_down(134),[42]=hl.is_key_down(50),[54]=hl.is_key_down(62)} '
-    + 'local SE = false local CE = {} '
-    + 'local CM = {[29]=1,[97]=1,[56]=1,[100]=1,[125]=1,[126]=1} '
-    + 'local SH = {[42]=1,[54]=1} '
-    + 'local AL = {[1]=1,[59]=1,[60]=1,[61]=1,[62]=1,[63]=1,[64]=1,[65]=1,[66]=1,[67]=1,[68]=1,[87]=1,[88]=1,'
-    + '[99]=1,[113]=1,[114]=1,[115]=1,[163]=1,[164]=1,[165]=1,[166]=1,[183]=1,[184]=1,[185]=1,[186]=1,[187]=1,'
-    + '[188]=1,[189]=1,[190]=1,[191]=1,[192]=1,[193]=1,[194]=1,[212]=1,[224]=1,[225]=1,[227]=1,[228]=1,[229]=1,'
-    + '[230]=1,[237]=1,[238]=1,[247]=1,[248]=1,[464]=1,[465]=1,[530]=1,[531]=1,[532]=1} '
-    + 'local SP = {"polkit","pinentry","1password","bitwarden","keepass","enpass","dashlane","proton-pass","proton pass",'
-    + '"keyring","kwallet","askpass","gpg-agent","incognito","inprivate","private browsing","sign in","log in",'
-    + '"password","passphrase","passkey","two-factor","two factor","authentication required","unlock vault","verification code"} '
-    + 'local function ws() '
-    + 'local w = hl.get_active_window() '
-    + 'if not w then return false end '
-    + 'local c = tostring(w.class or ""):lower() '
-    + 'if c == "" then return false end '
-    + 'local s = c .. " " .. tostring(w.title or ""):lower() '
-    + 'for i = 1, #SP do if string.find(s, SP[i], 1, true) then return false end end '
-    + 'return true end '
-    + 'local function em(kc, st, t) hl.dispatch(hl.dsp.event("omakeycastr," .. kc .. "," .. st .. "," .. t)) end '
-    + 'local function ch() return M[29] or M[97] or M[56] or M[100] or M[125] or M[126] end '
-    + 'OMAKEYCASTR_SUB = hl.on("input.keyboard.key", function(kc, t, st) '
-    + 'local ec = kc - 8 if ec < 0 or ec >= 768 then return end '
-    + 'if st ~= 0 and st ~= 1 and st ~= 2 then return end '
-    + 'if CM[ec] then '
-    + 'local was = ch() M[ec] = (st ~= 0) '
-    + 'if not ws() then '
-    + 'if st == 0 and CE[ec] then em(kc, 0, t) CE[ec] = nil end '
-    + 'if st == 0 and SE and not ch() then em(50, 0, t) SE = false end '
-    + 'return end '
-    + 'if st == 1 and not was and (M[42] or M[54]) and not SE then em(50, 1, t) SE = true end '
-    + 'CE[ec] = (st ~= 0) or nil em(kc, st, t) '
-    + 'if st == 0 and SE and not ch() then em(50, 0, t) SE = false end '
-    + 'return end '
-    + 'if SH[ec] then '
-    + 'M[ec] = (st ~= 0) '
-    + 'if st == 0 and SE and not (M[42] or M[54]) then em(50, 0, t) SE = false '
-    + 'elseif st == 1 and ch() and ws() and not SE then em(50, 1, t) SE = true end '
-    + 'return end '
-    + 'if not ch() and not AL[ec] then return end '
-    + 'if not ws() then return end '
-    + 'em(kc, st, t) end)'
-  readonly property string luaUnregisterExpr:
-    'if OMAKEYCASTR_SUB then OMAKEYCASTR_SUB:remove() OMAKEYCASTR_SUB = nil end'
+  function buildLuaRegisterExpr(ownerToken) {
+    const tok = String(ownerToken || "").replace(/[^A-Za-z0-9_-]/g, "")
+    const ttl = root.luaLeaseSeconds
+    const ttlMs = ttl * 1000
+    return (
+      'if OMAKEYCASTR_SUB then OMAKEYCASTR_SUB:remove() OMAKEYCASTR_SUB = nil end '
+      + 'OMAKEYCASTR_OWNER = "' + tok + '" '
+      + 'OMAKEYCASTR_EXP = os.time() + ' + ttl + ' '
+      + 'local TOK = "' + tok + '" '
+      + 'local opt = tostring(hl.get_config("input:kb_options") or ""):lower() '
+      + 'local lay = tostring(hl.get_config("input:kb_layout") or ""):lower() '
+      + 'local var = tostring(hl.get_config("input:kb_variant") or ""):lower() '
+      + 'local lalt_txt = opt:find("lv3:lalt",1,true) or opt:find("lv5:lalt",1,true) or opt:find("lv3:alt_switch",1,true) or opt:find("lv5:alt_switch",1,true) or opt:find("compose:lalt",1,true) '
+      + 'local lctl_txt = opt:find("lv3:lctrl",1,true) or opt:find("lv5:lctrl",1,true) or opt:find("lv3:ctrl",1,true) or opt:find("lv5:ctrl",1,true) or opt:find("compose:lctrl",1,true) '
+      + 'local rctl_txt = opt:find("lv3:rctrl",1,true) or opt:find("lv5:rctrl",1,true) or opt:find("lv3:ctrl",1,true) or opt:find("lv5:ctrl",1,true) or opt:find("compose:rctrl",1,true) '
+      + 'local lwin_txt = opt:find("lv3:lwin",1,true) or opt:find("lv5:lwin",1,true) or opt:find("lv3:win",1,true) or opt:find("lv5:win",1,true) or opt:find("compose:lwin",1,true) '
+      + 'local rwin_txt = opt:find("lv3:rwin",1,true) or opt:find("lv5:rwin",1,true) or opt:find("lv3:win",1,true) or opt:find("lv5:win",1,true) or opt:find("compose:rwin",1,true) '
+      + 'local intl_risk = (lay ~= "" and lay ~= "us") or var:find("intl",1,true) or var:find("altgr",1,true) or var:find("dead",1,true) or opt:find("lv3:",1,true) or opt:find("lv5:",1,true) '
+      + 'local CM = {} '
+      + 'if not lctl_txt then CM[29] = 1 end '
+      + 'if not rctl_txt then CM[97] = 1 end '
+      + 'if not lalt_txt then CM[56] = 1 end '
+      + 'if not lwin_txt then CM[125] = 1 end '
+      + 'if not rwin_txt then CM[126] = 1 end '
+      // Right Alt (evdev 100 / xkb 108) is unconditionally excluded from CM and suppresses emission when held.
+      + 'local M = {[29]=hl.is_key_down(37),[97]=hl.is_key_down(105),[56]=hl.is_key_down(64),[100]=hl.is_key_down(108),'
+      + '[125]=hl.is_key_down(133),[126]=hl.is_key_down(134),[42]=hl.is_key_down(50),[54]=hl.is_key_down(62)} '
+      + 'local SE = false local CE = {} '
+      + 'local SH = {[42]=1,[54]=1} '
+      + 'local AL = {[1]=1,[59]=1,[60]=1,[61]=1,[62]=1,[63]=1,[64]=1,[65]=1,[66]=1,[67]=1,[68]=1,[87]=1,[88]=1,'
+      + '[99]=1,[113]=1,[114]=1,[115]=1,[163]=1,[164]=1,[165]=1,[166]=1,[183]=1,[184]=1,[185]=1,[186]=1,[187]=1,'
+      + '[188]=1,[189]=1,[190]=1,[191]=1,[192]=1,[193]=1,[194]=1,[212]=1,[224]=1,[225]=1,[227]=1,[228]=1,[229]=1,'
+      + '[230]=1,[237]=1,[238]=1,[247]=1,[248]=1,[464]=1,[465]=1,[530]=1,[531]=1,[532]=1} '
+      + 'local SP = {"polkit","pinentry","1password","bitwarden","keepass","enpass","dashlane","proton-pass","proton pass",'
+      + '"keyring","kwallet","askpass","gpg-agent","incognito","inprivate","private browsing","sign in","log in",'
+      + '"password","passphrase","passkey","two-factor","two factor","authentication required","unlock vault","verification code"} '
+      + 'local function drop_sub() if OMAKEYCASTR_OWNER == TOK then if OMAKEYCASTR_SUB then OMAKEYCASTR_SUB:remove() OMAKEYCASTR_SUB = nil end OMAKEYCASTR_OWNER = nil OMAKEYCASTR_EXP = nil end end '
+      + 'local function alive() if OMAKEYCASTR_OWNER ~= TOK or os.time() >= (OMAKEYCASTR_EXP or 0) then drop_sub() return false end return true end '
+      + 'local function ws() '
+      + 'local w = hl.get_active_window() '
+      + 'if not w then return false end '
+      + 'local c = tostring(w.class or ""):lower() '
+      + 'if c == "" then return false end '
+      + 'local s = c .. " " .. tostring(w.title or ""):lower() '
+      + 'for i = 1, #SP do if string.find(s, SP[i], 1, true) then return false end end '
+      + 'return true end '
+      + 'local function em(kc, st, t) hl.dispatch(hl.dsp.event("omakeycastr," .. kc .. "," .. st .. "," .. t)) end '
+      + 'local function ctl() return (CM[29] and M[29]) or (CM[97] and M[97]) end '
+      + 'local function lalt() return (CM[56] and M[56]) end '
+      + 'local function sup() return (CM[125] and M[125]) or (CM[126] and M[126]) end '
+      + 'local function ch() if M[100] then return false end if sup() then return true end if intl_risk and ctl() and lalt() then return false end return ctl() or lalt() end '
+      + 'local function arm() if type(hl.timer) ~= "function" then return end '
+      + 'OMAKEYCASTR_TMR = hl.timer(function() '
+      + 'OMAKEYCASTR_TMR = nil '
+      + 'if OMAKEYCASTR_OWNER ~= TOK then return end '
+      + 'if os.time() >= (OMAKEYCASTR_EXP or 0) then drop_sub() else arm() end '
+      + 'end, { timeout = ' + ttlMs + ', type = "oneshot" }) end '
+      + 'OMAKEYCASTR_SUB = hl.on("input.keyboard.key", function(kc, t, st) '
+      + 'if not alive() then return end '
+      + 'local ec = kc - 8 if ec < 0 or ec >= 768 then return end '
+      + 'if st ~= 0 and st ~= 1 and st ~= 2 then return end '
+      + 'if ec == 100 then M[100] = (st ~= 0) return end '
+      + 'if CM[ec] then '
+      + 'local was = ch() M[ec] = (st ~= 0) '
+      + 'if not ws() or (M[100] and not (st == 0 and CE[ec])) then '
+      + 'if st == 0 and CE[ec] then em(kc, 0, t) CE[ec] = nil end '
+      + 'if st == 0 and SE and not ch() then em(50, 0, t) SE = false end '
+      + 'return end '
+      + 'if st == 1 and not was and ch() and (M[42] or M[54]) and not SE then em(50, 1, t) SE = true end '
+      + 'if st == 1 and not ch() then return end '
+      + 'CE[ec] = (st ~= 0) or nil em(kc, st, t) '
+      + 'if st == 0 and SE and not ch() then em(50, 0, t) SE = false end '
+      + 'return end '
+      + 'if SH[ec] then '
+      + 'M[ec] = (st ~= 0) '
+      + 'if st == 0 and SE and not (M[42] or M[54]) then em(50, 0, t) SE = false '
+      + 'elseif st == 1 and ch() and ws() and not SE then em(50, 1, t) SE = true end '
+      + 'return end '
+      + 'if not ch() and not AL[ec] then return end '
+      + 'if M[100] then return end '
+      + 'if not ws() then return end '
+      + 'em(kc, st, t) end) '
+      + 'arm()'
+    )
+  }
+  function buildLuaRenewExpr(ownerToken) {
+    const tok = String(ownerToken || "").replace(/[^A-Za-z0-9_-]/g, "")
+    return 'if OMAKEYCASTR_OWNER == "' + tok + '" and OMAKEYCASTR_SUB then OMAKEYCASTR_EXP = os.time() + ' + root.luaLeaseSeconds + ' end'
+  }
+  function buildLuaUnregisterExpr(ownerToken, forceAll) {
+    if (forceAll) {
+      return 'if OMAKEYCASTR_SUB then OMAKEYCASTR_SUB:remove() OMAKEYCASTR_SUB = nil end OMAKEYCASTR_OWNER = nil OMAKEYCASTR_EXP = nil'
+    }
+    const tok = String(ownerToken || "").replace(/[^A-Za-z0-9_-]/g, "")
+    return 'if OMAKEYCASTR_OWNER == "' + tok + '" then if OMAKEYCASTR_SUB then OMAKEYCASTR_SUB:remove() OMAKEYCASTR_SUB = nil end OMAKEYCASTR_OWNER = nil OMAKEYCASTR_EXP = nil end'
+  }
   readonly property bool wantReader: root.primarySettled && root.casting && !root.sessionLocked && !root.authCancelled && (root.useHyprlandBus || !root.helperMissing)
   readonly property bool shouldRunReader: wantReader && !root.readerCommandRestarting && !root.readerRetryCooldown
   readonly property var readerCommand: {
@@ -310,6 +364,10 @@ BarWidget {
     if (root.minimalFontSize > maxFont) root.minimalFontSize = maxFont
   }
 
+  function newLuaOwnerToken() {
+    return Date.now().toString(36) + "_" + Math.floor(Math.random() * 1e9).toString(36)
+  }
+
   function applyLua(luaExpr) {
     if (!root.isPrimaryHost) return
     if (hyprReplProc.running) {
@@ -324,11 +382,15 @@ BarWidget {
   function syncLuaSub() {
     if (!root.isPrimaryHost) return
     if (root.wantLuaSub) {
+      const tok = newLuaOwnerToken()
+      root.luaOwnerToken = tok
       root.luaSubRegistered = true
-      applyLua(root.luaRegisterExpr)
+      applyLua(buildLuaRegisterExpr(tok))
     } else if (root.luaSubRegistered || root.pendingLua !== "") {
+      const oldTok = root.luaOwnerToken
       root.luaSubRegistered = false
-      applyLua(root.luaUnregisterExpr)
+      root.luaOwnerToken = ""
+      applyLua(buildLuaUnregisterExpr(oldTok, true))
     }
   }
 
@@ -619,8 +681,19 @@ BarWidget {
   onIsPrimaryHostChanged: {
     if (!isPrimaryHost) {
       primarySettleTimer.stop()
+      luaLeaseTimer.stop()
+      if (root.luaSubRegistered && root.luaOwnerToken !== "") {
+        const handoffExpr = buildLuaUnregisterExpr(root.luaOwnerToken, false)
+        root.luaSubRegistered = false
+        root.luaOwnerToken = ""
+        hyprReplProc.exitSeen = false
+        hyprReplProc.command = ["hyprctl", "repl", handoffExpr]
+        hyprReplProc.running = true
+      } else {
+        root.luaSubRegistered = false
+        root.luaOwnerToken = ""
+      }
       root.primarySettled = false
-      root.luaSubRegistered = false
       root.pills = []
       root.ripples = []
       root.activeMods = []
@@ -637,9 +710,12 @@ BarWidget {
   Component.onDestruction: {
     primarySettleTimer.stop()
     readerRestartTimer.stop()
-    if (root.luaSubRegistered) {
+    luaLeaseTimer.stop()
+    if (root.luaSubRegistered && root.luaOwnerToken !== "") {
+      const cleanupExpr = buildLuaUnregisterExpr(root.luaOwnerToken, false)
       root.luaSubRegistered = false
-      applyLua(root.luaUnregisterExpr)
+      root.luaOwnerToken = ""
+      applyLua(cleanupExpr)
     }
     root.primarySettled = false
   }
@@ -726,6 +802,20 @@ BarWidget {
     onTriggered: root.readerRetryCooldown = false
   }
 
+  // Renews the Hyprland Lua listener lease only while casting is active on the
+  // zero-setup shortcut bus. Completely stopped when off, paused, locked, or on evdev.
+  Timer {
+    id: luaLeaseTimer
+    interval: 3000
+    repeat: true
+    running: root.isPrimaryHost && root.wantLuaSub && root.luaSubRegistered && root.luaOwnerToken !== ""
+    onTriggered: {
+      if (root.wantLuaSub && root.luaOwnerToken !== "") {
+        root.applyLua(root.buildLuaRenewExpr(root.luaOwnerToken))
+      }
+    }
+  }
+
   Process {
     id: readerProc
     running: root.shouldRunReader
@@ -793,7 +883,10 @@ BarWidget {
       if (!event) return
       if (event.name === "configreloaded") {
         if (root.wantLuaSub) {
-          root.applyLua(root.luaRegisterExpr)
+          const tok = root.newLuaOwnerToken()
+          root.luaOwnerToken = tok
+          root.luaSubRegistered = true
+          root.applyLua(root.buildLuaRegisterExpr(tok))
           root.sendReaderControl("reload_keymap")
         }
         return
