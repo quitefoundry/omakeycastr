@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import select
 import signal
 import socket
@@ -27,6 +28,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 
@@ -1511,6 +1513,118 @@ def main() -> int:
         return 0
 
     policy_sig = ""
+    fifo_dir = ""
+    fifo_path = ""
+    fifo_rfd = -1
+    fifo_hs = ""
+    fifo_ready = False
+    fifo_created_at = 0.0
+    fifo_buf = bytearray()
+    last_bus_sig = ""
+    last_bus_stamp = -1
+    last_bus_at = 0.0
+
+    def unlink_private_fifo_path() -> None:
+        nonlocal fifo_dir, fifo_path
+        if fifo_path:
+            try:
+                os.unlink(fifo_path)
+            except OSError:
+                pass
+            fifo_path = ""
+        if fifo_dir:
+            try:
+                os.rmdir(fifo_dir)
+            except OSError:
+                pass
+            fifo_dir = ""
+
+    def close_private_fifo() -> None:
+        nonlocal fifo_rfd, fifo_hs, fifo_ready, fifo_created_at
+        unlink_private_fifo_path()
+        if fifo_rfd >= 0:
+            try:
+                os.close(fifo_rfd)
+            except OSError:
+                pass
+            fifo_rfd = -1
+        fifo_hs = ""
+        fifo_ready = False
+        fifo_created_at = 0.0
+        fifo_buf.clear()
+
+    def open_private_fifo() -> tuple[str, str] | None:
+        nonlocal fifo_dir, fifo_path, fifo_rfd, fifo_hs, fifo_ready, fifo_created_at
+        close_private_fifo()
+        xdg = os.environ.get("XDG_RUNTIME_DIR", "")
+        if not xdg or not xdg.startswith("/"):
+            return None
+        tmp_dir = ""
+        tmp_path = ""
+        rfd = -1
+        try:
+            st_xdg = os.lstat(xdg)
+            if not stat.S_ISDIR(st_xdg.st_mode) or st_xdg.st_uid != os.getuid() or (st_xdg.st_mode & 0o077):
+                return None
+            tmp_dir = tempfile.mkdtemp(prefix="omakeycastr-", dir=xdg)
+            os.chmod(tmp_dir, 0o700)
+            tmp_path = os.path.join(tmp_dir, "k")
+            os.mkfifo(tmp_path, 0o600)
+            rfd = os.open(tmp_path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+            st_f = os.fstat(rfd)
+            if not stat.S_ISFIFO(st_f.st_mode) or st_f.st_uid != os.getuid() or (st_f.st_mode & 0o077):
+                raise OSError("FIFO verification failed")
+            hs = secrets.token_hex(16)
+        except OSError:
+            if rfd >= 0:
+                try:
+                    os.close(rfd)
+                except OSError:
+                    pass
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            if tmp_dir:
+                try:
+                    os.rmdir(tmp_dir)
+                except OSError:
+                    pass
+            return None
+        fifo_dir = tmp_dir
+        fifo_path = tmp_path
+        fifo_rfd = rfd
+        fifo_hs = hs
+        fifo_ready = False
+        fifo_created_at = time.monotonic()
+        fifo_buf.clear()
+        return (fifo_path, hs)
+
+    def emit_bus_policy_with_fifo(policy: dict, computed_sig: str, nonce: str = "") -> None:
+        nonlocal policy_sig
+        if policy.get("safe") is True and computed_sig:
+            transport = open_private_fifo()
+            if transport is None:
+                close_private_fifo()
+                policy_sig = ""
+                fail = {"type": "socket2_policy", "safe": False, "reason": "private_transport_unavailable"}
+                if nonce:
+                    fail["nonce"] = nonce
+                emit(fail)
+                return
+            policy_sig = computed_sig
+            payload = {**policy, "fifo": transport[0], "hs": transport[1]}
+            if nonce:
+                payload["nonce"] = nonce
+            emit(payload)
+            return
+        close_private_fifo()
+        policy_sig = ""
+        if nonce:
+            policy["nonce"] = nonce
+        emit(policy)
+
     if hyprland_bus:
         emit({
             "type": "status",
@@ -1521,9 +1635,9 @@ def main() -> int:
             "evdevAvailable": False,
             "helperInstalled": helper_ok,
         })
-        policy, computed_sig = compute_socket2_safety_policy(xkb)
-        policy_sig = computed_sig if (policy.get("safe") is True and computed_sig) else ""
-        emit(policy)
+        if not host_paused:
+            policy, computed_sig = compute_socket2_safety_policy(xkb)
+            emit_bus_policy_with_fifo(policy, computed_sig)
     elif not use_helper:
         if host_paused:
             close_direct_devices(devices, probed_paths)
@@ -1653,6 +1767,8 @@ def main() -> int:
         host_paused = next_paused
         clear_input_state()
         if hyprland_bus:
+            if host_paused:
+                close_private_fifo()
             return
         if host_paused:
             if use_helper and helper_proc and helper_proc.stdin and not helper_proc.stdin.closed:
@@ -1676,20 +1792,20 @@ def main() -> int:
     bus_info = {"mouse": False, "touchpad": False, "touchscreen": False}
 
     def emit_socket2_policy(force: bool = False, nonce: str = "") -> None:
-        nonlocal policy_sig
         if not hyprland_bus:
             return
         policy, new_sig = compute_socket2_safety_policy(xkb)
-        if not force and policy.get("safe") is True and new_sig and new_sig == policy_sig:
-            ack = {"type": "socket2_policy_ack", "safe": True, "sig": new_sig}
-            if nonce:
-                ack["nonce"] = nonce
-            emit(ack)
-            return
-        policy_sig = new_sig if (policy.get("safe") is True and new_sig) else ""
-        if nonce:
-            policy["nonce"] = nonce
-        emit(policy)
+        if not force:
+            if fifo_rfd < 0 or not fifo_ready:
+                emit_bus_policy_with_fifo(policy, new_sig, nonce=nonce)
+                return
+            if policy.get("safe") is True and new_sig and new_sig == policy_sig:
+                ack = {"type": "socket2_policy_ack", "safe": True, "sig": new_sig}
+                if nonce:
+                    ack["nonce"] = nonce
+                emit(ack)
+                return
+        emit_bus_policy_with_fifo(policy, new_sig, nonce=nonce)
 
     def reload_keymap() -> None:
         nonlocal ctx, keymap, xkb_state, base_xkb_state, layout
@@ -1986,6 +2102,76 @@ def main() -> int:
                 return False
         return True
 
+    def drain_private_fifo() -> None:
+        nonlocal fifo_ready, policy_sig, last_bus_sig, last_bus_stamp, last_bus_at
+        if fifo_rfd < 0:
+            return
+        while True:
+            try:
+                chunk = os.read(fifo_rfd, 1024)
+            except BlockingIOError:
+                break
+            except OSError:
+                close_private_fifo()
+                policy_sig = ""
+                emit({"type": "socket2_policy", "safe": False, "reason": "private_transport_error"})
+                return
+            if not chunk:
+                close_private_fifo()
+                return
+            fifo_buf.extend(chunk)
+            if len(fifo_buf) > 4096:
+                close_private_fifo()
+                policy_sig = ""
+                emit({"type": "socket2_policy", "safe": False, "reason": "private_transport_overflow"})
+                return
+            while b"\n" in fifo_buf:
+                idx = fifo_buf.index(b"\n")
+                line = bytes(fifo_buf[:idx]).strip().decode("utf-8", errors="ignore")
+                del fifo_buf[:idx + 1]
+                if not line:
+                    continue
+                if not fifo_ready:
+                    parts = line.split(",")
+                    if (
+                        len(parts) == 3
+                        and parts[0] == "R"
+                        and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", parts[1])
+                        and secrets.compare_digest(parts[2], fifo_hs)
+                    ):
+                        fifo_ready = True
+                        unlink_private_fifo_path()
+                        continue
+                    close_private_fifo()
+                    policy_sig = ""
+                    emit({"type": "socket2_policy", "safe": False, "reason": "transport_handshake_failed"})
+                    return
+                if host_paused:
+                    continue
+                parts = line.split(",")
+                if len(parts) != 3:
+                    continue
+                try:
+                    kc = int(parts[0])
+                    st = int(parts[1])
+                    stamp = int(parts[2])
+                except ValueError:
+                    continue
+                if kc <= 8 or kc >= 0x300 + 8 or st not in (0, 1, 2) or stamp < 0:
+                    continue
+                ev_code = kc - 8
+                now_mono = time.monotonic()
+                sig = f"{ev_code}:{st}"
+                dup = sig == last_bus_sig and (
+                    (stamp > 0 and stamp == last_bus_stamp) or (now_mono - last_bus_at) < 0.025
+                )
+                last_bus_sig = sig
+                last_bus_stamp = stamp
+                last_bus_at = now_mono
+                if dup:
+                    continue
+                process_event(bus_info, 1, EV_KEY, ev_code, st, now_mono)
+
     def drain_control_stdin() -> bool:
         nonlocal running
         while True:
@@ -2041,6 +2227,8 @@ def main() -> int:
             watch_fds = [stop_rfd]
             if ctrl_fd >= 0:
                 watch_fds.append(ctrl_fd)
+            if hyprland_bus and fifo_rfd >= 0:
+                watch_fds.append(fifo_rfd)
             if use_helper and helper_proc and helper_proc.stdout and not helper_proc.stdout.closed:
                 helper_out_fd = helper_proc.stdout.fileno()
                 watch_fds.append(helper_out_fd)
@@ -2049,7 +2237,12 @@ def main() -> int:
                 watch_fds.extend(fd_map.keys())
 
             try:
-                wait_s = 0.25 if (terminal_auth_paused and not host_paused) else 5.0
+                if hyprland_bus and fifo_rfd >= 0 and not fifo_ready:
+                    wait_s = 0.5
+                elif terminal_auth_paused and not host_paused:
+                    wait_s = 0.25
+                else:
+                    wait_s = 5.0
                 readable, _, _ = select.select(watch_fds, [], [], wait_s)
             except InterruptedError:
                 continue
@@ -2075,6 +2268,15 @@ def main() -> int:
             if ctrl_fd >= 0 and ctrl_fd in readable:
                 if not drain_control_stdin():
                     break
+
+            if hyprland_bus and fifo_rfd >= 0 and fifo_rfd in readable:
+                drain_private_fifo()
+
+            if hyprland_bus and fifo_rfd >= 0 and not fifo_ready and fifo_created_at > 0.0:
+                if (time.monotonic() - fifo_created_at) >= 3.0:
+                    close_private_fifo()
+                    policy_sig = ""
+                    emit({"type": "socket2_policy", "safe": False, "reason": "transport_handshake_timeout"})
 
             if helper_out_fd >= 0 and helper_out_fd in readable:
                 while True:
@@ -2176,6 +2378,7 @@ def main() -> int:
                         k: v for k, v in last_hotkey_seen.items() if (now - v[0]) <= 1.0
                     }
     finally:
+        close_private_fifo()
         stop_helper(helper_proc)
         for pipe_fd in (stop_rfd, stop_wfd):
             try:

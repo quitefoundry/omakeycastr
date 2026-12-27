@@ -39,16 +39,15 @@ BarWidget {
   property var socket2Policy: null
   property string socket2PolicyJson: ""
   property string socket2PolicySig: ""
+  property string socket2Fifo: ""
+  property string socket2Hs: ""
   property string pendingPolicyNonce: ""
   property string pendingPolicyOwner: ""
   property double pendingPolicyGen: 0
   property int policyNonceCounter: 0
   property bool socket2PolicyUnsafe: false
-  readonly property bool socket2PolicySafe: !!(root.socket2Policy && root.socket2Policy.safe === true && root.socket2PolicySig !== "")
+  readonly property bool socket2PolicySafe: !!(root.socket2Policy && root.socket2Policy.safe === true && root.socket2PolicySig !== "" && root.socket2Fifo !== "" && root.socket2Hs !== "")
   readonly property int luaLeaseSeconds: 8
-  property string lastLuaSig: ""
-  property real lastLuaStamp: -1
-  property real lastLuaAt: 0
   property string statusError: ""
   property int deviceCount: 0
   property string activeLayout: "us"
@@ -105,6 +104,7 @@ BarWidget {
   readonly property string helperSourcePath: decodeURIComponent(
     String(Qt.resolvedUrl("keycastr-evdev-helper.py")).replace(/^file:\/\//, ""))
   readonly property string helperInstallCommand: "sudo install -D -o root -g root -m 0755 \"" + helperSourcePath + "\" /usr/lib/omakeycastr/keycastr-evdev-helper.py"
+  readonly property string xdgRuntimeDir: String(Quickshell.env("XDG_RUNTIME_DIR") || "").replace(/\/+$/, "")
   readonly property string stateDirPath: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/omarchy"
   readonly property string stateFilePath: stateDirPath + "/omakeycastr.json"
   readonly property string ipcToggleCommand: "omarchy-shell io.github.quitefoundry.omakeycastr toggle"
@@ -119,18 +119,26 @@ BarWidget {
   readonly property bool useHyprlandBus: root.luaBusSupported && !root.useEvdevBackend
   readonly property bool wantLuaSub: root.primarySettled && root.casting && !root.effectivePaused && root.useHyprlandBus && !root.authCancelled && root.socket2PolicySafe && readerProc.running
   readonly property bool mouseNeedsOptionalHelper: (root.wantsPrivateEvdev || root.socket2PolicyUnsafe) && root.useHyprlandBus && !root.directEvdevAvailable
-  // Effective-XKB in-compositor filter + generation-fenced owner lease:
-  // - Tables (ctrl, lalt, super, shift, bare, blocked_hold, block_ctrl_alt) are
-  //   compiled by libxkbcommon in keycastr-reader.py across ALL keyboards from
-  //   `hyprctl devices -j`. Uncertain/custom-kb_file/uncompilable mappings fail
-  //   closed (safe=false) and never register a socket2 listener.
-  // - Any remapped or text-altering keycode is physically tracked in BH and
-  //   suppresses all emission while held.
-  // - Registration, renewal, and cleanup are all fenced by monotonic
-  //   (OMAKEYCASTR_OWNER, OMAKEYCASTR_GEN) plus OMAKEYCASTR_REVOKED tombstones
-  //   and client-side expiry so queued renewals or delayed registrations can
-  //   never resurrect a stopped owner or replace a successor host.
-  readonly property string luaEventName: "omakeycastr"
+  // Effective-XKB in-compositor filter + private unlinked FIFO + generation-fenced lease:
+  // - Keycodes are NEVER broadcast to Hyprland's shared socket2 IPC (no hl.dsp.event).
+  // - keycastr-reader.py creates a 0600 FIFO inside a 0700 directory in $XDG_RUNTIME_DIR
+  //   with a 128-bit handshake token; Lua opens it "r+" (never blocks on open), writes the
+  //   handshake, and the reader immediately unlinks the path so it behaves as a private
+  //   anonymous pipe held solely by Hyprland and the reader.
+  // - Compiled libxkbcommon tables (ctrl, lalt, super, shift, bare, blocked_hold,
+  //   block_ctrl_alt) and sensitive-window filtering still run inside Lua as defense in
+  //   depth, and global kb_file / unknown active mappings fail closed.
+  // - Registration, renewal, and cleanup are fenced by monotonic
+  //   (OMAKEYCASTR_OWNER, OMAKEYCASTR_GEN), OMAKEYCASTR_REVOKED tombstones,
+  //   client-side expiry, reader-exit revocation, and fresh policy-ack renewals.
+  function isValidPrivateFifo(fifoPath, hs) {
+    const p = String(fifoPath || "")
+    const h = String(hs || "")
+    if (!root.xdgRuntimeDir || !/^[0-9a-f]{32}$/.test(h)) return false
+    if (p.indexOf("..") !== -1 || p.indexOf(root.xdgRuntimeDir + "/omakeycastr-") !== 0) return false
+    const tail = p.slice(root.xdgRuntimeDir.length + 1)
+    return /^omakeycastr-[A-Za-z0-9_-]+\/k$/.test(tail)
+  }
   function luaIntSetLiteral(arr) {
     if (!Array.isArray(arr)) return "{}"
     const parts = []
@@ -167,6 +175,9 @@ BarWidget {
   }
   function buildLuaRegisterExpr(ownerToken, gen, policy) {
     if (!policy || policy.safe !== true) return ""
+    const fifoPath = String(policy.fifo || "")
+    const hs = String(policy.hs || "")
+    if (!isValidPrivateFifo(fifoPath, hs)) return ""
     const tok = String(ownerToken || "").replace(/[^A-Za-z0-9_-]/g, "")
     const g = Math.floor(Number(gen) || 0)
     const ttl = root.luaLeaseSeconds
@@ -190,6 +201,7 @@ BarWidget {
     const blockCA = policy.block_ctrl_alt === true ? "true" : "false"
     return (
       'local TOK = "' + tok + '" local GEN = ' + g + ' local CEXP = ' + clientExp + ' '
+      + 'local FIFO = "' + fifoPath + '" local HS = "' + hs + '" '
       + 'OMAKEYCASTR_REVOKED = OMAKEYCASTR_REVOKED or {} '
       + 'if OMAKEYCASTR_REVOKED[TOK] then return end '
       + 'if GEN <= (OMAKEYCASTR_GEN or 0) then return end '
@@ -198,6 +210,13 @@ BarWidget {
       + luaRevokeSnippet("OMAKEYCASTR_OWNER")
       + 'end '
       + 'if OMAKEYCASTR_SUB then OMAKEYCASTR_SUB:remove() OMAKEYCASTR_SUB = nil end '
+      + 'if OMAKEYCASTR_F then pcall(function() OMAKEYCASTR_F:close() end) OMAKEYCASTR_F = nil end '
+      + 'local F = io.open(FIFO, "r+") '
+      + 'if not F then OMAKEYCASTR_OWNER = nil OMAKEYCASTR_EXP = 0 return end '
+      + 'F:setvbuf("line") '
+      + 'local okh = F:write("R," .. TOK .. "," .. HS .. "\\n") '
+      + 'if not okh or not F:flush() then pcall(function() F:close() end) OMAKEYCASTR_OWNER = nil OMAKEYCASTR_EXP = 0 return end '
+      + 'OMAKEYCASTR_F = F '
       + 'OMAKEYCASTR_OWNER = TOK '
       + 'OMAKEYCASTR_GEN = GEN '
       + 'OMAKEYCASTR_EXP = math.min(CEXP, os.time() + ' + ttl + ') '
@@ -211,9 +230,10 @@ BarWidget {
       + 'local function revoke_tok(tk) ' + luaRevokeSnippet("tk") + 'end '
       + 'local function drop_sub() if OMAKEYCASTR_OWNER == TOK and OMAKEYCASTR_GEN == GEN then '
       + 'revoke_tok(TOK) if OMAKEYCASTR_SUB then OMAKEYCASTR_SUB:remove() OMAKEYCASTR_SUB = nil end '
+      + 'if OMAKEYCASTR_F then pcall(function() OMAKEYCASTR_F:close() end) OMAKEYCASTR_F = nil end '
       + 'OMAKEYCASTR_OWNER = nil OMAKEYCASTR_EXP = 0 end end '
       + 'local function alive() '
-      + 'if OMAKEYCASTR_REVOKED[TOK] or OMAKEYCASTR_OWNER ~= TOK or OMAKEYCASTR_GEN ~= GEN or os.time() >= (OMAKEYCASTR_EXP or 0) then '
+      + 'if OMAKEYCASTR_REVOKED[TOK] or OMAKEYCASTR_OWNER ~= TOK or OMAKEYCASTR_GEN ~= GEN or OMAKEYCASTR_F ~= F or os.time() >= (OMAKEYCASTR_EXP or 0) then '
       + 'drop_sub() return false end return true end '
       + 'local function any_bh() for _, down in pairs(BH) do if down then return true end end return false end '
       + 'local function has_map(tb) for k, _ in pairs(tb) do if M[k] then return true end end return false end '
@@ -228,7 +248,10 @@ BarWidget {
       + 'local s = c .. " " .. tostring(w.title or ""):lower() '
       + 'for i = 1, #SP do if string.find(s, SP[i], 1, true) then return false end end '
       + 'return true end '
-      + 'local function em(kc, st, t) hl.dispatch(hl.dsp.event("omakeycastr," .. kc .. "," .. st .. "," .. t)) end '
+      + 'local function em(kc, st, t) '
+      + 'if not F or OMAKEYCASTR_F ~= F then drop_sub() return end '
+      + 'local okw = F:write(kc .. "," .. st .. "," .. t .. "\\n") '
+      + 'if not okw or not F:flush() then drop_sub() end end '
       + 'local function arm() if type(hl.timer) ~= "function" then return end '
       + 'OMAKEYCASTR_TMR = hl.timer(function() '
       + 'OMAKEYCASTR_TMR = nil '
@@ -275,12 +298,13 @@ BarWidget {
     return (
       'local TOK = "' + tok + '" local GEN = ' + g + ' local CEXP = ' + clientExp + ' '
       + 'OMAKEYCASTR_REVOKED = OMAKEYCASTR_REVOKED or {} '
-      + 'if OMAKEYCASTR_SUB and not OMAKEYCASTR_REVOKED[TOK] and OMAKEYCASTR_OWNER == TOK and OMAKEYCASTR_GEN == GEN '
+      + 'if OMAKEYCASTR_SUB and OMAKEYCASTR_F and not OMAKEYCASTR_REVOKED[TOK] and OMAKEYCASTR_OWNER == TOK and OMAKEYCASTR_GEN == GEN '
       + 'and os.time() < (OMAKEYCASTR_EXP or 0) and CEXP > os.time() then '
       + 'OMAKEYCASTR_EXP = math.min(CEXP, os.time() + ' + root.luaLeaseSeconds + ') '
       + 'elseif OMAKEYCASTR_OWNER == TOK and OMAKEYCASTR_GEN == GEN and os.time() >= (OMAKEYCASTR_EXP or 0) then '
       + luaRevokeSnippet("TOK")
       + 'if OMAKEYCASTR_SUB then OMAKEYCASTR_SUB:remove() OMAKEYCASTR_SUB = nil end '
+      + 'if OMAKEYCASTR_F then pcall(function() OMAKEYCASTR_F:close() end) OMAKEYCASTR_F = nil end '
       + 'OMAKEYCASTR_OWNER = nil OMAKEYCASTR_EXP = 0 end'
     )
   }
@@ -293,6 +317,7 @@ BarWidget {
       + 'if GEN > (OMAKEYCASTR_GEN or 0) then OMAKEYCASTR_GEN = GEN end '
       + 'if OMAKEYCASTR_OWNER == TOK or (OMAKEYCASTR_SUB and os.time() >= (OMAKEYCASTR_EXP or 0)) then '
       + 'if OMAKEYCASTR_SUB then OMAKEYCASTR_SUB:remove() OMAKEYCASTR_SUB = nil end '
+      + 'if OMAKEYCASTR_F then pcall(function() OMAKEYCASTR_F:close() end) OMAKEYCASTR_F = nil end '
       + 'OMAKEYCASTR_OWNER = nil OMAKEYCASTR_EXP = 0 end'
     )
   }
@@ -452,6 +477,8 @@ BarWidget {
     root.socket2Policy = null
     root.socket2PolicyJson = ""
     root.socket2PolicySig = ""
+    root.socket2Fifo = ""
+    root.socket2Hs = ""
     root.pendingPolicyNonce = ""
     root.pendingPolicyOwner = ""
     root.pendingPolicyGen = 0
@@ -521,26 +548,6 @@ BarWidget {
     } else {
       revokeLuaSub()
     }
-  }
-
-  function parseLuaKeyEvent(data) {
-    const parts = String(data == null ? "" : data).split(",")
-    if (parts.length !== 4 || parts[0] !== root.luaEventName) return null
-    const kc = Number(parts[1])
-    if (!isFinite(kc) || Math.floor(kc) !== kc || kc <= 8 || kc >= 0x300 + 8) return null
-    const state = Number(parts[2])
-    if (state !== 0 && state !== 1 && state !== 2) return null
-    const code = kc - 8
-    const timeMs = Number(parts[3])
-    const stamp = isFinite(timeMs) && timeMs >= 0 ? timeMs : 0
-    const sig = code + ":" + state
-    const now = Date.now()
-    const dup = sig === root.lastLuaSig && ((stamp > 0 && stamp === root.lastLuaStamp) || (now - root.lastLuaAt) < 25)
-    root.lastLuaSig = sig
-    root.lastLuaStamp = stamp
-    root.lastLuaAt = now
-    if (dup) return null
-    return { code: code, state: state }
   }
 
   function sendReaderControl(cmd) {
@@ -754,14 +761,18 @@ BarWidget {
       root.pendingPolicyOwner = ""
       root.pendingPolicyGen = 0
       const nextSig = typeof obj.sig === "string" ? obj.sig : ""
-      if (obj.safe === true && nextSig !== "") {
+      const nextFifo = typeof obj.fifo === "string" ? obj.fifo : ""
+      const nextHs = typeof obj.hs === "string" ? obj.hs : ""
+      if (obj.safe === true && nextSig !== "" && root.isValidPrivateFifo(nextFifo, nextHs)) {
         const comparable = Object.assign({}, obj)
         delete comparable.nonce
         const nextJson = JSON.stringify(comparable)
-        const changed = nextSig !== root.socket2PolicySig || nextJson !== root.socket2PolicyJson
+        const changed = nextSig !== root.socket2PolicySig || nextFifo !== root.socket2Fifo || nextHs !== root.socket2Hs || nextJson !== root.socket2PolicyJson
         const wasRegistered = root.luaSubRegistered
         root.socket2PolicyJson = nextJson
         root.socket2PolicySig = nextSig
+        root.socket2Fifo = nextFifo
+        root.socket2Hs = nextHs
         root.socket2PolicyUnsafe = false
         root.socket2Policy = obj
         if (root.isPrimaryHost && root.wantLuaSub && (wasRegistered ? changed : !root.luaSubRegistered)) {
@@ -833,9 +844,12 @@ BarWidget {
     if (effectivePaused) {
       clearPills()
       if (root.activeMods.length > 0) root.activeMods = []
+      root.revokeLuaSub()
+      root.clearSocket2Policy()
       sendReaderControl("pause")
     } else if (root.wantReader) {
       sendReaderControl("resume")
+      if (root.useHyprlandBus) sendReaderControl("reload_keymap")
     }
   }
 
@@ -1074,12 +1088,7 @@ BarWidget {
         root.revokeLuaSub()
         root.clearSocket2Policy()
         root.sendReaderControl("reload_keymap")
-        return
       }
-      if (!root.wantLuaSub || event.name !== "custom") return
-      const parsed = root.parseLuaKeyEvent(event.data)
-      if (!parsed) return
-      root.sendReaderControl("key " + parsed.code + " " + parsed.state)
     }
   }
 
