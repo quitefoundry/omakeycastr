@@ -1632,7 +1632,6 @@ def main() -> int:
             "devices": 1,
             "layout": layout,
             "mode": "hyprland-bus",
-            "evdevAvailable": False,
             "helperInstalled": helper_ok,
         })
         if not host_paused:

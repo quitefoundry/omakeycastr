@@ -715,7 +715,9 @@ BarWidget {
     const obj = Model.parseReaderLine(line)
     if (!obj) return
     if (obj.type === "status") {
-      if (obj.evdevAvailable !== undefined) root.directEvdevAvailable = obj.evdevAvailable === true
+      if (obj.evdevAvailable !== undefined && obj.mode !== "hyprland-bus") {
+        root.directEvdevAvailable = obj.evdevAvailable === true
+      }
       if (obj.helperInstalled !== undefined) root.helperInstalled = obj.helperInstalled === true
       if (obj.ok === true) {
         root.readerRestartAttempts = 0
@@ -869,6 +871,9 @@ BarWidget {
   }
 
   onWantsPrivateEvdevChanged: {
+    if (root.wantsPrivateEvdev && !root.directEvdevAvailable && !checkProc.running) {
+      checkProc.running = true
+    }
     if (root.casting && root.wantsPrivateEvdev && root.helperInstalled && !root.directEvdevAvailable && !root.authCancelled) {
       root.helperOptInActive = true
     } else if (!root.wantsPrivateEvdev && root.helperOptInActive) {
