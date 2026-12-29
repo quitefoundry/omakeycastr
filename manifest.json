@@ -5,7 +5,7 @@
   "version": "1.4.0",
   "author": "quitefoundry",
   "license": "MIT",
-  "description": "On-screen Super, Ctrl, and Alt keybinding and shortcut overlay for screen recordings and streams — with Hyprland Bindings text or symbol styles, Default rising bezels, Svelte live-modifier bar, Minimal keycap HUD, and pointer/touch ripples.",
+  "description": "On-screen keybinding, keystroke, and pointer overlay for screen recordings, streams, tutorials, and live demos — with Hyprland Bindings text or Symbols, Default / Svelte / Minimal visualizers, and mouse/touch ripples.",
   "kinds": [
     "bar-widget"
   ],
@@ -14,7 +14,7 @@
   },
   "barWidget": {
     "displayName": "OmaKeyCastr",
-    "description": "Keybinding and shortcut overlay for screen recordings & streams (Hyprland Bindings or Symbols, Default / Svelte / Minimal) with mouse/touch ripples.",
+    "description": "Keybinding, keystroke, and pointer overlay for screen recordings, streams, tutorials & live demos.",
     "category": "Widgets",
     "allowMultiple": false,
     "defaultSection": "right",
