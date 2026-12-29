@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "io.github.quitefoundry.omakeycastr",
   "name": "OmaKeyCastr",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "author": "quitefoundry",
   "license": "MIT",
-  "description": "Keystroke, shortcut, and pointer visualizer for Omarchy with Default rising bezels, Svelte live-modifier bezel, Minimal keycap HUD, and pointer/touch ripples.",
+  "description": "On-screen Super, Ctrl, and Alt keybinding and shortcut overlay for screen recordings and streams — with Hyprland Bindings text or symbol styles, Default rising bezels, Svelte live-modifier bar, Minimal keycap HUD, and pointer/touch ripples.",
   "kinds": [
     "bar-widget"
   ],
@@ -14,8 +14,8 @@
   },
   "barWidget": {
     "displayName": "OmaKeyCastr",
-    "description": "Passive, click-through KeyCastr visualizer (Default, Svelte & Minimal) with mouse/touch pointer rings and privacy auto-pause.",
-    "category": "System",
+    "description": "Keybinding and shortcut overlay for screen recordings & streams (Hyprland Bindings or Symbols, Default / Svelte / Minimal) with mouse/touch ripples.",
+    "category": "Widgets",
     "allowMultiple": false,
     "defaultSection": "right",
     "defaults": {
@@ -31,7 +31,7 @@
       "minimalBezelSize": 80,
       "minimalFontSize": 58,
       "minimalBorderRadius": 10,
-      "symbolStyle": "symbols",
+      "symbolStyle": "text",
       "bezelTheme": "theme",
       "textTheme": "auto",
       "corner": "bottom-left",
@@ -131,9 +131,9 @@
       {
         "key": "symbolStyle",
         "type": "string",
-        "label": "Modifier style",
-        "description": "Use modifier glyphs (⌃ ⌥ ⇧ ⌘) or text labels.",
-        "defaultValue": "symbols"
+        "label": "Key style",
+        "description": "text (Hyprland Bindings, e.g. Super + K) or symbols (⌃ ⌥ ⇧ ⌘ glyphs).",
+        "defaultValue": "text"
       },
       {
         "key": "bezelTheme",

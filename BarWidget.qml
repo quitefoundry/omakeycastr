@@ -13,7 +13,7 @@ BarWidget {
   id: root
   moduleName: "io.github.quitefoundry.omakeycastr"
 
-  property bool casting: false
+  property bool casting: true
   property bool popupOpen: false
   property var pills: []
   property var ripples: []
@@ -29,6 +29,7 @@ BarWidget {
   property bool luaSubRegistered: false
   property bool helperOptInActive: false
   property bool userInitiatedCasting: false
+  property bool userClickedRecheck: false
   property bool sessionAllowPkexec: false
   property bool sessionStartPaused: false
   property string readerMode: ""
@@ -46,6 +47,7 @@ BarWidget {
   property double pendingPolicyGen: 0
   property int policyNonceCounter: 0
   property bool socket2PolicyUnsafe: false
+  property string socket2PolicyReason: ""
   readonly property bool socket2PolicySafe: !!(root.socket2Policy && root.socket2Policy.safe === true && root.socket2PolicySig !== "" && root.socket2Fifo !== "" && root.socket2Hs !== "")
   readonly property int luaLeaseSeconds: 8
   property string statusError: ""
@@ -67,7 +69,7 @@ BarWidget {
   property int minimalBezelSize: Math.round(Model.clamp(setting("minimalBezelSize", 80), 48, 160, 80))
   property int minimalFontSize: Math.round(Model.clamp(setting("minimalFontSize", 58), 20, Math.floor(0.85 * minimalBezelSize), 58))
   property int minimalBorderRadius: Math.round(Model.clamp(setting("minimalBorderRadius", 10), 0, 32, 10))
-  property string symbolStyle: Model.normalizeSymbolStyle(setting("symbolStyle", "symbols"))
+  property string symbolStyle: Model.normalizeSymbolStyle(setting("symbolStyle", "text"))
   property string bezelTheme: Model.normalizeBezelTheme(setting("bezelTheme", "theme"))
   property string textTheme: Model.normalizeTextTheme(setting("textTheme", "auto"))
   property string corner: Model.normalizeCorner(setting("corner", "bottom-left"))
@@ -652,6 +654,8 @@ BarWidget {
     root.statusError = ""
     root.authCancelled = false
     root.helperMissing = false
+    root.socket2PolicyReason = ""
+    root.userClickedRecheck = true
     checkProc.running = true
   }
 
@@ -759,7 +763,16 @@ BarWidget {
         root.helperMissing = false
         root.authRequired = true
         root.statusError = Model.sanitizeText(obj.detail || "", 160)
+        if (root.userClickedRecheck) {
+          root.userClickedRecheck = false
+          if (root.wantsPrivateEvdev && !root.directEvdevAvailable && !root.authCancelled) {
+            root.userInitiatedCasting = true
+            root.helperOptInActive = true
+            if (!root.casting) root.setCasting(true)
+          }
+        }
       } else if (obj.reason === "auth_cancelled") {
+        root.userClickedRecheck = false
         root.authRequired = true
         root.authCancelled = !root.luaBusSupported
         root.helperOptInActive = false
@@ -767,6 +780,7 @@ BarWidget {
         root.statusError = Model.sanitizeText(obj.detail || "Authorization cancelled.", 160)
         if (!root.luaBusSupported && root.casting) root.casting = false
       } else {
+        root.userClickedRecheck = false
         root.statusError = Model.sanitizeText(obj.detail || obj.reason || "Input reader error", 160)
         if (root.useHyprlandBus) {
           root.revokeLuaSub()
@@ -794,6 +808,7 @@ BarWidget {
         root.socket2Fifo = nextFifo
         root.socket2Hs = nextHs
         root.socket2PolicyUnsafe = false
+        root.socket2PolicyReason = ""
         root.socket2Policy = obj
         if (root.isPrimaryHost && root.wantLuaSub && (wasRegistered ? changed : !root.luaSubRegistered)) {
           registerLuaSubWithPolicy()
@@ -801,7 +816,10 @@ BarWidget {
       } else {
         root.revokeLuaSub()
         root.clearSocket2Policy()
-        if (obj.reason !== "private_transport_closed") root.socket2PolicyUnsafe = true
+        if (obj.reason !== "private_transport_closed") {
+          root.socket2PolicyUnsafe = true
+          root.socket2PolicyReason = Model.sanitizeText(obj.reason || "", 48)
+        }
       }
       return
     }
@@ -1410,6 +1428,17 @@ BarWidget {
             }
 
             Text {
+              visible: root.socket2PolicyUnsafe && root.socket2PolicyReason !== ""
+              textFormat: Text.PlainText
+              width: parent.width
+              wrapMode: Text.WrapAnywhere
+              text: strings.t("popup.perm.reason").arg(root.socket2PolicyReason)
+              color: root.panelMutedColor
+              font.family: root.panelFontFamily
+              font.pixelSize: Commons.Style.font.caption
+            }
+
+            Text {
               visible: root.helperMissing || (root.mouseNeedsOptionalHelper && !root.helperInstalled)
               textFormat: Text.PlainText
               width: parent.width
@@ -1628,6 +1657,36 @@ BarWidget {
               accent: root.panelAccentColor
               onToggled: {
                 root.svelteDisplayAll = !root.svelteDisplayAll
+                root.saveState()
+              }
+            }
+          }
+
+          // KEY STYLE (Hyprland Bindings vs Symbols — applies to Default, Svelte & Minimal across all display modes)
+          Column {
+            width: parent.width
+            spacing: Commons.Style.space(3)
+
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("popup.section.style")
+              color: root.panelMutedColor
+              font.family: root.panelFontFamily
+              font.pixelSize: Commons.Style.font.caption
+            }
+
+            OptionStrip {
+              width: parent.width
+              foreground: root.panelTextColor
+              accent: root.panelAccentColor
+              fontFamily: root.panelFontFamily
+              value: root.symbolStyle
+              options: [
+                { value: "text", label: strings.t("popup.style.text") },
+                { value: "symbols", label: strings.t("popup.style.symbols") }
+              ]
+              onChosen: function(val) {
+                root.symbolStyle = Model.normalizeSymbolStyle(val)
                 root.saveState()
               }
             }
@@ -2140,35 +2199,6 @@ BarWidget {
               onMoved: function(v) { root.maxRows = Math.round(v) }
               onReleased: function(v) {
                 root.maxRows = Math.round(v)
-                root.saveState()
-              }
-            }
-          }
-
-          Column {
-            width: parent.width
-            spacing: Commons.Style.space(3)
-
-            Text {
-              textFormat: Text.PlainText
-              text: strings.t("popup.section.style")
-              color: root.panelMutedColor
-              font.family: root.panelFontFamily
-              font.pixelSize: Commons.Style.font.caption
-            }
-
-            OptionStrip {
-              width: parent.width
-              foreground: root.panelTextColor
-              accent: root.panelAccentColor
-              fontFamily: root.panelFontFamily
-              value: root.symbolStyle
-              options: [
-                { value: "symbols", label: strings.t("popup.style.symbols") },
-                { value: "text", label: strings.t("popup.style.text") }
-              ]
-              onChosen: function(val) {
-                root.symbolStyle = Model.normalizeSymbolStyle(val)
                 root.saveState()
               }
             }

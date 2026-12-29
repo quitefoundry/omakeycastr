@@ -1,0 +1,93 @@
+name: Update clone counter badge
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-clones:
+    runs-on: ubuntu-latest
+    if: ${{ github.repository == 'quitefoundry/omakeycastr' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - name: Fetch clone traffic and update badge
+        env:
+          TRAFFIC_TOKEN: ${{ secrets.TRAFFIC_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ -z "$TRAFFIC_TOKEN" ]; then
+            echo "TRAFFIC_TOKEN secret not set; skipping clone counter update."
+            exit 0
+          fi
+          node - <<'EOF'
+          const fs = require("node:fs");
+          const path = require("node:path");
+
+          async function main() {
+            const repo = process.env.REPO;
+            const token = process.env.TRAFFIC_TOKEN;
+            const res = await fetch(`https://api.github.com/repos/${repo}/traffic/clones`, {
+              headers: {
+                Authorization: `Bearer ${token}`,
+                Accept: "application/vnd.github+json",
+                "User-Agent": "omakeycastr-clone-counter"
+              }
+            });
+            if (!res.ok) {
+              console.error(`GitHub Traffic API returned ${res.status}`);
+              process.exit(1);
+            }
+            const data = await res.json();
+            const entries = Array.isArray(data.clones) ? data.clones : [];
+            const statePath = path.join(".github", "badges", "clones-state.json");
+            const badgePath = path.join(".github", "badges", "clones.json");
+
+            let state = { byDay: {} };
+            if (fs.existsSync(statePath)) {
+              try { state = JSON.parse(fs.readFileSync(statePath, "utf8")); } catch {}
+            }
+            if (!state.byDay || typeof state.byDay !== "object") state.byDay = {};
+
+            for (const row of entries) {
+              if (!row || typeof row.timestamp !== "string") continue;
+              const day = row.timestamp.slice(0, 10);
+              const count = Number(row.count || 0);
+              if (Number.isFinite(count) && count >= 0) {
+                state.byDay[day] = Math.max(Number(state.byDay[day] || 0), count);
+              }
+            }
+
+            const total = Object.values(state.byDay).reduce((sum, n) => sum + Number(n || 0), 0);
+            const fmt = total >= 1000 ? `${(total / 1000).toFixed(1)}k` : String(total);
+
+            fs.mkdirSync(path.dirname(badgePath), { recursive: true });
+            fs.writeFileSync(statePath, JSON.stringify(state, null, 2) + "\n");
+            fs.writeFileSync(badgePath, JSON.stringify({
+              schemaVersion: 1,
+              label: "installs (clones)",
+              message: fmt,
+              color: "blue"
+            }, null, 2) + "\n");
+            console.log(`Updated clone total: ${total}`);
+          }
+          main().catch((err) => { console.error(err); process.exit(1); });
+          EOF
+
+      - name: Commit updated badge
+        run: |
+          if [ -z "$(git status --porcelain .github/badges/)" ]; then
+            echo "No clone counter change."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .github/badges/clones.json .github/badges/clones-state.json
+          git commit -m "Update clone counter badge"
+          git push

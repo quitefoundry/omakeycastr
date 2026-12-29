@@ -21,7 +21,7 @@ PanelWindow {
   property var ripples: []
   property var activeMods: []
   property string visualizer: "default"
-  property string symbolStyle: "symbols"
+  property string symbolStyle: "text"
   property string bezelTheme: "theme"
   property string textTheme: "auto"
   property string corner: "bottom-left"
@@ -154,10 +154,13 @@ PanelWindow {
     const srcMods = (isFocusedScreen && Array.isArray(activeMods) && activeMods.length > 0)
       ? activeMods
       : (minimalHasPill && latestPill.preview === true && Array.isArray(latestPill.mods) ? latestPill.mods : [])
+    const useSymbols = Model.normalizeSymbolStyle(symbolStyle) === "symbols"
     const out = []
     for (let i = 0; i < Model.MOD_ORDER.length; i++) {
       const m = Model.MOD_ORDER[i]
-      if (srcMods.indexOf(m) !== -1) out.push(Model.MOD_SYMBOLS[m] || m)
+      if (srcMods.indexOf(m) !== -1) {
+        out.push(useSymbols ? (Model.MOD_SYMBOLS[m] || m) : (Model.MOD_TEXT[m] || m))
+      }
     }
     return out
   }
@@ -726,7 +729,9 @@ PanelWindow {
             text: overlay.latestPill ? String(overlay.latestPill.text || "") : ""
             color: minimalBox.activeFg
             font.family: overlay.fontFamily
-            font.pixelSize: overlay.minimalFontSize
+            font.pixelSize: overlay.symbolStyle === "text" && text.length > 2
+              ? Math.max(18, Math.round(overlay.minimalFontSize * 0.56))
+              : overlay.minimalFontSize
             font.bold: true
           }
         }

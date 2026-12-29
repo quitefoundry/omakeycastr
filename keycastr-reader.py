@@ -676,7 +676,7 @@ def query_hyprland_option_strict(option: str) -> tuple[bool, str]:
             ["hyprctl", "getoption", option, "-j"],
             capture_output=True,
             text=True,
-            timeout=0.5,
+            timeout=1.5,
             check=False,
         )
         if proc.returncode != 0 or not proc.stdout:
@@ -749,7 +749,7 @@ def query_hyprland_keyboards() -> list[dict] | None:
             ["hyprctl", "devices", "-j"],
             capture_output=True,
             text=True,
-            timeout=0.5,
+            timeout=1.5,
             check=False,
         )
         if proc.returncode != 0 or not proc.stdout:

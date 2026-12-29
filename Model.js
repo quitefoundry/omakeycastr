@@ -176,7 +176,7 @@ function normalizeDisplayMode(value) {
 }
 
 function normalizeSymbolStyle(value) {
-  return String(value || "") === "text" ? "text" : "symbols"
+  return String(value || "") === "symbols" ? "symbols" : "text"
 }
 
 function normalizeBezelTheme(value) {
@@ -222,7 +222,7 @@ function normalizeConfig(raw) {
     minimalBezelSize: minimalBezel,
     minimalFontSize: minimalFont,
     minimalBorderRadius: Math.round(clamp(src.minimalBorderRadius, 0, 32, 10)),
-    symbolStyle: normalizeSymbolStyle(src.symbolStyle),
+    symbolStyle: normalizeSymbolStyle(src.symbolStyle !== undefined ? src.symbolStyle : "text"),
     bezelTheme: normalizeBezelTheme(src.bezelTheme),
     textTheme: normalizeTextTheme(src.textTheme),
     corner: normalizeCorner(src.corner),

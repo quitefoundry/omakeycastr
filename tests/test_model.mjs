@@ -228,7 +228,9 @@ finally:
   let res = Model.pushEvent([], { type: "key", key: "c", mods: ["super"] }, svelteCmd, 1000, 1);
   res = Model.pushEvent(res.pills, { type: "key", key: "v", mods: ["super"] }, svelteCmd, 1100, res.nextId);
   assert.equal(res.pills.length, 1);
-  assert.equal(res.pills[0].text, "⌘V");
+  assert.equal(res.pills[0].text, "Super + V");
+  const svelteSym = Model.normalizeConfig({ visualizer: "svelte", svelteDisplayAll: false, symbolStyle: "symbols" });
+  assert.equal(Model.pushEvent([], { type: "key", key: "v", mods: ["super"] }, svelteSym, 1000, 1).pills[0].text, "⌘V");
   assert.equal(Model.pushEvent([], { type: "key", key: "Shift", mods: [], special: true, soloMod: true }, svelteCmd, 1000, 1).changed, false);
 
   const svelteDefault = Model.normalizeConfig({ visualizer: "svelte" });
@@ -243,7 +245,9 @@ finally:
   assert.equal(minDefaults.displayMode, "command");
   assert.equal(Model.pushEvent([], { type: "key", key: "a", mods: [], special: false, printable: true }, minCfg, 1000, 1).changed, false);
   const minSpec = Model.pushEvent([], { type: "key", key: "Space", mods: ["super"], special: true }, minCfg, 1000, 1);
-  assert.equal(minSpec.pills[0].text, "󱁐");
+  assert.equal(minSpec.pills[0].text, "Space");
+  const minSymCfg = Model.normalizeConfig({ visualizer: "minimal", minimalBezelSize: 60, minimalFontSize: 90, minimalDisplayAll: false, symbolStyle: "symbols" });
+  assert.equal(Model.pushEvent([], { type: "key", key: "Space", mods: ["super"], special: true }, minSymCfg, 1000, 1).pills[0].text, "󱁐");
   assert.equal(Model.pushEvent(minSpec.pills, { type: "key", key: "Space", mods: ["super"], special: true, repeat: true }, minCfg, 1050, 2).changed, false);
 
   const svelteAll = Model.normalizeConfig({ visualizer: "svelte", svelteDisplayAll: true });
@@ -294,8 +298,16 @@ finally:
   assert.equal(defCfg.browserCommandOnly, true);
   assert.equal(defCfg.mouseMode, "none");
   assert.equal(defCfg.displayMode, "command");
+  assert.equal(defCfg.symbolStyle, "text");
   assert.equal(defCfg.svelteDisplayAll, false);
   assert.equal(defCfg.minimalDisplayAll, false);
+  const rDefText = Model.pushEvent([], { type: "key", key: "k", mods: ["super"] }, defCfg, 1000, 1);
+  assert.equal(rDefText.pills[0].text, "Super + K");
+  const svelteTextSlots = Model.svelteModifierSlots("text");
+  assert.deepEqual(Array.from(svelteTextSlots, (s) => s.label), ["Shift", "Ctrl", "Alt", "Super"]);
+  const minTextCfg = Model.normalizeConfig({ visualizer: "minimal", symbolStyle: "text" });
+  const rMinText = Model.pushEvent([], { type: "key", key: "Return", mods: ["super"], special: true }, minTextCfg, 1000, 1);
+  assert.equal(rMinText.pills[0].text, "Enter");
 
   const rawAll = Model.normalizeConfig({
     visualizer: "default",
