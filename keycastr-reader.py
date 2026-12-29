@@ -942,6 +942,7 @@ def compute_socket2_safety_policy(xkb) -> tuple[dict, str]:
     specs: set[tuple[str, str, str, str, str]] = set()
     active_checks: list[tuple[tuple[str, str, str, str, str], int, str]] = []
     device_snapshots_set: set[tuple[str, str, str, str, str, int, str]] = set()
+    device_layouts: dict[str, str] = {}
     for kb in keyboards:
         if not isinstance(kb, dict):
             return ({"type": "socket2_policy", "safe": False, "reason": "invalid_device_entry"}, "")
@@ -950,10 +951,11 @@ def compute_socket2_safety_policy(xkb) -> tuple[dict, str]:
             return ({"type": "socket2_policy", "safe": False, "reason": "invalid_device_kb_file"}, "")
         if isinstance(dev_kb_file, str) and dev_kb_file.strip() and dev_kb_file.strip() != "[[EMPTY]]":
             return ({"type": "socket2_policy", "safe": False, "reason": "custom_device_kb_file"}, "")
-        for field in ("rules", "model", "layout", "variant", "options", "active_keymap"):
+        for field in ("name", "rules", "model", "layout", "variant", "options", "active_keymap"):
             val = kb.get(field)
             if val is not None and not isinstance(val, str):
                 return ({"type": "socket2_policy", "safe": False, "reason": f"invalid_{field}"}, "")
+        kb_name = str(kb.get("name") or "").strip()
         rules = str(kb.get("rules") or "").strip()
         model = str(kb.get("model") or "").strip()
         layout = str(kb.get("layout") or "").strip()
@@ -967,6 +969,8 @@ def compute_socket2_safety_policy(xkb) -> tuple[dict, str]:
         active_keymap = str(kb.get("active_keymap") or "").strip()
         if not active_keymap or active_keymap in ("[[EMPTY]]", "(unnamed)") or active_keymap.casefold() == "unknown":
             return ({"type": "socket2_policy", "safe": False, "reason": "unknown_active_keymap"}, "")
+        if kb_name:
+            device_layouts[kb_name] = active_keymap
         spec = (rules, model, layout, variant, options)
         specs.add(spec)
         active_checks.append((spec, active_idx, active_keymap))
@@ -1052,6 +1056,7 @@ def compute_socket2_safety_policy(xkb) -> tuple[dict, str]:
             "type": "socket2_policy",
             "safe": True,
             "sig": sig,
+            "deviceLayouts": device_layouts,
             **body,
         },
         sig,
@@ -1842,7 +1847,8 @@ def main() -> int:
                 "layout": layout,
                 "mode": "hyprland-bus" if hyprland_bus else ("pkexec" if use_helper else "direct"),
             })
-        emit_socket2_policy(force=True)
+        if not (hyprland_bus and host_paused):
+            emit_socket2_policy(force=True)
 
     def process_event(info: dict, src_key: int, ev_type: int, code: int, value: int, now_mono: float) -> None:
         nonlocal sock_path, last_auth_check_mono, last_mods, enter_grace_until

@@ -42,6 +42,7 @@ BarWidget {
   property string socket2PolicySig: ""
   property string socket2Fifo: ""
   property string socket2Hs: ""
+  property var socket2DeviceLayouts: ({})
   property string pendingPolicyNonce: ""
   property string pendingPolicyOwner: ""
   property double pendingPolicyGen: 0
@@ -90,16 +91,41 @@ BarWidget {
   readonly property bool isPrimaryHost: !!root.bar && (peerWidgets.length === 0 || peerWidgets[0] === root)
   readonly property string focusedScreenName: Hyprland.focusedMonitor ? String(Hyprland.focusedMonitor.name || "") : ""
 
+  property string ipcActiveClass: ""
+  property string ipcActiveTitle: ""
+  property bool ipcFocusSeeded: false
+  readonly property var hyprToplevel: Hyprland.activeToplevel
+  readonly property var hyprIpcObj: hyprToplevel && hyprToplevel.lastIpcObject ? hyprToplevel.lastIpcObject : null
   readonly property var activeToplevel: ToplevelManager.activeToplevel
-  readonly property string activeAppId: activeToplevel ? String(activeToplevel.appId || "") : ""
-  readonly property string activeTitle: activeToplevel ? String(activeToplevel.title || "") : ""
+  readonly property string activeAppId: root.ipcFocusSeeded
+    ? root.ipcActiveClass
+    : (hyprIpcObj && String(hyprIpcObj.class || "").trim().length > 0
+      ? String(hyprIpcObj.class || "")
+      : (activeToplevel ? String(activeToplevel.appId || "") : ""))
+  readonly property string activeTitle: root.ipcFocusSeeded
+    ? root.ipcActiveTitle
+    : (hyprIpcObj && String(hyprIpcObj.title || "").length > 0
+      ? String(hyprIpcObj.title || "")
+      : (hyprToplevel && String(hyprToplevel.title || "").length > 0
+        ? String(hyprToplevel.title || "")
+        : (activeToplevel ? String(activeToplevel.title || "") : "")))
   readonly property bool sessionStateKnown: !!root.bar && typeof root.bar.sessionLocked === "boolean"
   readonly property bool sessionLocked: !sessionStateKnown || root.bar.sessionLocked === true
-  readonly property bool focusKnown: !!activeToplevel && activeAppId.trim().length > 0
+  readonly property var focusedWorkspaceObj: Hyprland.focusedWorkspace
+  readonly property bool focusKnown: activeAppId.trim().length > 0
+  readonly property bool emptyWorkspaceConfirmed: !root.focusKnown
+    && (root.ipcFocusSeeded ? root.ipcActiveClass.trim().length === 0 : (!hyprToplevel && !activeToplevel))
+    && focusedWorkspaceObj !== null
+    && focusedWorkspaceObj.toplevels !== null
+    && focusedWorkspaceObj.toplevels !== undefined
+    && focusedWorkspaceObj.toplevels.values !== undefined
+    && focusedWorkspaceObj.toplevels.values.length === 0
+  property bool focusUnknownPaused: false
+  readonly property bool focusSafeForShortcuts: root.focusKnown || root.emptyWorkspaceConfirmed
   readonly property bool sensitiveFocused: root.autoPauseSensitive && (Model.isSensitiveWindow(activeAppId, activeTitle) || root.terminalAuthPaused)
   readonly property bool browserFocused: Model.isBrowserWindow(activeAppId)
   readonly property bool browserPrivacyActive: root.browserCommandOnly && root.browserFocused
-  readonly property bool effectivePaused: root.sessionLocked || !root.focusKnown || root.sensitiveFocused
+  readonly property bool effectivePaused: root.sessionLocked || root.sensitiveFocused || root.focusUnknownPaused
 
   readonly property string readerPath: decodeURIComponent(
     String(Qt.resolvedUrl("keycastr-reader.py")).replace(/^file:\/\//, ""))
@@ -258,7 +284,10 @@ BarWidget {
       + 'local function any_sh() for k, _ in pairs(SH) do if M[k] then return true end end return false end '
       + 'local function ws() '
       + 'local w = hl.get_active_window() '
-      + 'if not w then return false end '
+      + 'if not w then '
+      + 'local wk = hl.get_active_workspace() '
+      + 'if wk and type(wk.windows) == "number" and wk.windows == 0 then return true end '
+      + 'return false end '
       + 'local c = tostring(w.class or ""):lower() '
       + 'if c == "" then return false end '
       + 'local s = c .. " " .. tostring(w.title or ""):lower() '
@@ -499,6 +528,7 @@ BarWidget {
     root.socket2PolicySig = ""
     root.socket2Fifo = ""
     root.socket2Hs = ""
+    root.socket2DeviceLayouts = ({})
     root.pendingPolicyNonce = ""
     root.pendingPolicyOwner = ""
     root.pendingPolicyGen = 0
@@ -685,7 +715,10 @@ BarWidget {
     if (!root.isPrimaryHost || !ev) return
     const now = Date.now()
     const baseCfg = currentConfig()
-    const cfg = isTestPreview === true ? baseCfg : Model.applyBrowserPrivacy(baseCfg, root.browserFocused)
+    let cfg = isTestPreview === true ? baseCfg : Model.applyBrowserPrivacy(baseCfg, root.browserFocused)
+    if (isTestPreview !== true && root.emptyWorkspaceConfirmed) {
+      cfg = Object.assign({}, cfg, { displayMode: "command", svelteDisplayAll: false, minimalDisplayAll: false })
+    }
 
     const evScreen = (ev.type === "mouse" && isFinite(Number(ev.x)) && isFinite(Number(ev.y)) && isTestPreview !== true)
       ? monitorNameForPoint(Number(ev.x), Number(ev.y))
@@ -808,6 +841,7 @@ BarWidget {
         root.socket2PolicySig = nextSig
         root.socket2Fifo = nextFifo
         root.socket2Hs = nextHs
+        root.socket2DeviceLayouts = (obj.deviceLayouts && typeof obj.deviceLayouts === "object") ? obj.deviceLayouts : ({})
         root.socket2PolicyUnsafe = false
         root.socket2PolicyReason = ""
         root.socket2Policy = obj
@@ -902,6 +936,20 @@ BarWidget {
     }
   }
 
+  onFocusSafeForShortcutsChanged: {
+    if (focusSafeForShortcuts) {
+      focusPauseTimer.stop()
+      root.focusUnknownPaused = false
+    } else if (root.sessionLocked || root.sensitiveFocused || !root.casting) {
+      focusPauseTimer.stop()
+      root.focusUnknownPaused = true
+    } else {
+      // Absorb single-packet IPC ordering gaps (openwindow/closewindow vs
+      // activewindow) without tearing down the FIFO or dropping the first shortcut.
+      focusPauseTimer.restart()
+    }
+  }
+
   onSensitiveFocusedChanged: {
     if (root.isPrimaryHost && sensitiveFocused) clearPills()
   }
@@ -948,6 +996,7 @@ BarWidget {
       pruneTimer.stop()
       rippleTimer.stop()
       focusClearTimer.stop()
+      focusPauseTimer.stop()
     } else {
       primarySettleTimer.restart()
     }
@@ -961,6 +1010,7 @@ BarWidget {
     readerRestartTimer.stop()
     luaLeaseTimer.stop()
     focusClearTimer.stop()
+    focusPauseTimer.stop()
     revokeLuaSub()
     root.primarySettled = false
   }
@@ -1013,6 +1063,18 @@ BarWidget {
     onTriggered: root.schedulePrune()
   }
 
+  // Brief settle timer so async openwindow/closewindow vs activewindow packet
+  // ordering never flaps effectivePaused and tears down the listener mid-launch.
+  Timer {
+    id: focusPauseTimer
+    interval: 80
+    repeat: false
+    running: false
+    onTriggered: {
+      if (!root.focusSafeForShortcuts) root.focusUnknownPaused = true
+    }
+  }
+
   // Clears already-visible bezels if focus remains unknown past a brief
   // window-launch/focus-handoff gap. Capture itself still pauses at 0ms.
   Timer {
@@ -1021,7 +1083,7 @@ BarWidget {
     repeat: false
     running: false
     onTriggered: {
-      if (!root.focusKnown || root.sessionLocked || root.sensitiveFocused) {
+      if (!root.focusSafeForShortcuts || root.sessionLocked || root.sensitiveFocused) {
         root.clearPills()
       }
     }
@@ -1050,6 +1112,7 @@ BarWidget {
     running: false
     onTriggered: {
       root.primarySettled = root.isPrimaryHost
+      root.focusUnknownPaused = !root.focusSafeForShortcuts
       if (root.primarySettled && !checkProc.running) {
         checkProc.running = true
       }
@@ -1153,14 +1216,65 @@ BarWidget {
 
   Connections {
     target: Hyprland
-    enabled: root.isPrimaryHost && root.useHyprlandBus
+    enabled: root.isPrimaryHost
 
     function onRawEvent(event) {
       if (!event) return
-      if (event.name === "configreloaded" || event.name === "activelayout") {
+      if (event.name === "activewindow") {
+        const raw = String(event.data || "")
+        const comma = raw.indexOf(",")
+        const cls = comma === -1 ? raw : raw.slice(0, comma)
+        const ttl = comma === -1 ? "" : raw.slice(comma + 1)
+        root.ipcActiveClass = cls
+        root.ipcActiveTitle = ttl
+        root.ipcFocusSeeded = true
+        return
+      }
+      if (event.name === "windowtitlev2") {
+        const raw = String(event.data || "")
+        const comma = raw.indexOf(",")
+        if (comma !== -1 && root.hyprIpcObj && String(root.hyprIpcObj.address || "").replace(/^0x/, "") === raw.slice(0, comma).replace(/^0x/, "")) {
+          root.ipcActiveTitle = raw.slice(comma + 1)
+        }
+        return
+      }
+      if (event.name === "activewindowv2" && String(event.data || "").trim() === "") {
+        root.ipcActiveClass = ""
+        root.ipcActiveTitle = ""
+        root.ipcFocusSeeded = true
+        return
+      }
+      if (root.useHyprlandBus && event.name === "activelayout") {
+        // fcitx5 re-announces the same active layout on every window open/close;
+        // only revoke immediately when the layout actually changes or the device is new.
+        const raw = String(event.data || "")
+        const comma = raw.indexOf(",")
+        const dev = comma === -1 ? "" : raw.slice(0, comma).trim()
+        const lay = comma === -1 ? "" : raw.slice(comma + 1).trim()
+        const known = dev !== "" && root.socket2DeviceLayouts && root.socket2DeviceLayouts[dev]
+        if (root.luaSubRegistered && known && known.toLowerCase() === lay.toLowerCase()) {
+          if (root.wantLuaSub && root.pendingPolicyNonce === "" && root.luaOwnerToken !== "" && root.luaActiveGen > 0) {
+            const nonce = root.nextPolicyNonce()
+            root.pendingPolicyNonce = nonce
+            root.pendingPolicyOwner = root.luaOwnerToken
+            root.pendingPolicyGen = root.luaActiveGen
+            root.sendReaderControl("check_policy " + nonce)
+          }
+          return
+        }
         root.revokeLuaSub()
         root.clearSocket2Policy()
-        root.sendReaderControl("reload_keymap")
+        if (root.wantReader && !root.effectivePaused) {
+          root.sendReaderControl("reload_keymap")
+        }
+        return
+      }
+      if (root.useHyprlandBus && event.name === "configreloaded") {
+        root.revokeLuaSub()
+        root.clearSocket2Policy()
+        if (root.wantReader && !root.effectivePaused) {
+          root.sendReaderControl("reload_keymap")
+        }
       }
     }
   }
@@ -1262,7 +1376,7 @@ BarWidget {
         ? strings.t("bar.tooltip.noperm")
         : (root.sessionLocked
           ? strings.t("bar.tooltip.locked")
-          : ((!root.focusKnown || root.sensitiveFocused) && root.casting
+          : ((!root.focusSafeForShortcuts || root.sensitiveFocused) && root.casting
             ? strings.t("bar.tooltip.paused")
             : (root.browserPrivacyActive && root.casting
               ? strings.t("bar.tooltip.browser")
@@ -1390,14 +1504,14 @@ BarWidget {
               elide: Text.ElideRight
               text: root.sessionLocked
                 ? strings.t("popup.subtitle.locked")
-                : (!root.focusKnown && root.casting
+                : (!root.focusSafeForShortcuts && root.casting
                   ? strings.t("popup.subtitle.focusunknown")
                   : (root.sensitiveFocused && root.casting
                     ? strings.t("popup.subtitle.paused")
                     : (root.browserPrivacyActive && root.casting
                       ? strings.t("popup.subtitle.browser")
                       : (root.casting ? strings.t("popup.subtitle.on") : strings.t("popup.subtitle.off")))))
-              color: (root.sensitiveFocused || !root.focusKnown) && root.casting ? root.panelUrgentColor : root.panelMutedColor
+              color: (root.sensitiveFocused || !root.focusSafeForShortcuts) && root.casting ? root.panelUrgentColor : root.panelMutedColor
               font.family: root.panelFontFamily
               font.pixelSize: Commons.Style.font.caption
             }

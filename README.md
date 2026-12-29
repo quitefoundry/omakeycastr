@@ -17,7 +17,7 @@ On-screen keybinding, keystroke, and pointer overlay for **screen recordings, st
 ## Step-by-Step Setup
 
 ### 1. Install and enable (zero setup for shortcuts)
-Installs OmaKeyCastr, asks where to place the `󰘳` icon on your bar (defaults to `right`), and starts casting immediately in **Hyprland Bindings** (`Command Only`, no `sudo` or group changes required):
+Installs OmaKeyCastr, asks where to place the `⌘` icon on your bar (defaults to `right`), and starts casting immediately in **Hyprland Bindings** (`Command Only`, no `sudo` or group changes required):
 
 ```bash
 omarchy plugin add https://github.com/quitefoundry/omakeycastr --enable
@@ -30,9 +30,9 @@ omarchy bar put io.github.quitefoundry.omakeycastr --section right
 ```
 
 ### 2. Use it
-- **Left-click `󰘳`** on the bar to open **Display / General** settings.
-- **Right-click `󰘳`** anytime to pause or resume capture.
-- **Middle-click `󰘳`** (or click **Test Bezel**) to preview a bezel.
+- **Left-click `⌘`** on the bar to open **Display / General** settings.
+- **Right-click `⌘`** anytime to pause or resume capture.
+- **Middle-click `⌘`** (or click **Test Bezel**) to preview a bezel.
 
 ### 3. Optional: enable `All Keys` typing & mouse/touch ripples
 Default keyboard shortcuts already work with zero extra setup. On systems without direct `/dev/input/event*` read access, install the standalone stdlib-only helper (`keycastr-evdev-helper.py`) as root-owned and non-writable (review it first):
@@ -91,7 +91,7 @@ Every visualizer supports both **Key Styles** in the **Display** tab:
 | Key Style | Example |
 | --- | --- |
 | **Hyprland Bindings** *(default)* | `Super + K`, `Super + Enter`, `Ctrl + C` |
-| **Symbols (⌃ ⌥ ⇧ ⌘)** | `⌘K`, `⌘↩`, `⌃C`, `⌘󱁐` |
+| **Symbols (⌃ ⌥ ⇧ ⌘)** | `⌘K`, `⌘↩`, `⌃C`, `⌘␣` |
 
 | Display Mode | What It Shows |
 | --- | --- |
