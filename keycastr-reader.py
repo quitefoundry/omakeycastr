@@ -624,7 +624,10 @@ def detect_terminal_auth(sock_path: str, uid: int) -> bool:
                 if not name.isdigit():
                     continue
                 try:
-                    if entry.stat(follow_symlinks=False).st_uid != uid:
+                    proc_uid = entry.stat(follow_symlinks=False).st_uid
+                    # sudo/su/passwd/pkexec are setuid root (euid 0); still strictly
+                    # gated below by user-owned pts_echo_off, pgrp==tpgid, and active window ancestry.
+                    if proc_uid != uid and proc_uid != 0:
                         continue
                     with open(f"/proc/{name}/comm", "r", encoding="utf-8", errors="replace") as cf:
                         comm_name = cf.read().strip()

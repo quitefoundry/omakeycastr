@@ -664,9 +664,15 @@ BarWidget {
       root.readerRetryCooldown = false
       readerRestartTimer.stop()
       root.userInitiatedCasting = true
-      if (root.wantsPrivateEvdev && root.helperInstalled && !root.directEvdevAvailable) {
-        root.sessionAllowPkexec = true
-        root.helperOptInActive = true
+      if (root.wantsPrivateEvdev && !root.directEvdevAvailable) {
+        if (root.helperInstalled) {
+          root.sessionAllowPkexec = true
+          root.helperOptInActive = true
+        } else {
+          // helperInstalled may be stale if the user just ran `sudo install` in a terminal.
+          root.pendingActivateHelperOnCheck = true
+          if (!checkProc.running) checkProc.running = true
+        }
       }
       root.statusError = ""
     } else {

@@ -619,11 +619,12 @@ function pushEvent(currentPills, event, rawConfig, nowMs, nextIdSeed) {
   // Single keys render in primary text color; multi-key chords highlight in accent color.
   var isChord = hasNonShiftMod(mods) || (mods.length > 0 && event.special === true)
 
-  if (config.visualizer !== "minimal" && last && !last.fading && !last.isTypingBuffer
+  if (config.visualizer !== "minimal" && last && !last.isTypingBuffer
       && String(last.screen || "") === targetScreen
-      && last.signature === sig && (ts - last.updatedAt) <= Math.max(900, config.lingerMs)) {
+      && last.signature === sig && ts < last.removeAt) {
     var updated = clonePill(last)
     updated.count = last.count + 1
+    updated.fading = false
     updated.updatedAt = ts
     updated.fadeAt = fadeAt
     updated.removeAt = removeAt

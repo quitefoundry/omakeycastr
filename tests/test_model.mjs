@@ -287,13 +287,21 @@ finally:
   assert.equal(repPills[0].text, "Super + Enter");
   assert.equal(repPills[0].count, 10);
 
-  // Once the previous bezel starts fading, a new press starts a fresh bezel
+  // While the previous bezel is still visibly fading, pressing again revives and increments it
   const faded = Model.tickPills(repPills, repT + 1000).pills;
   assert.equal(faded.length, 1);
   assert.equal(faded[0].fading, true);
-  const afterFade = Model.pushEvent(faded, { type: "key", key: "Return", mods: ["super"], special: true }, repCfg, repT + 1000, repNextId);
-  assert.equal(afterFade.pills.length, 2);
-  assert.equal(afterFade.pills[1].count, 1);
+  const revived = Model.pushEvent(faded, { type: "key", key: "Return", mods: ["super"], special: true }, repCfg, repT + 1000, repNextId);
+  assert.equal(revived.pills.length, 1);
+  assert.equal(revived.pills[0].fading, false);
+  assert.equal(revived.pills[0].count, 11);
+
+  // Once fully removed after removeAt, the next press starts fresh at ×1
+  const gone = Model.tickPills(revived.pills, revived.pills[0].removeAt).pills;
+  assert.equal(gone.length, 0);
+  const fresh = Model.pushEvent(gone, { type: "key", key: "Return", mods: ["super"], special: true }, repCfg, revived.pills[0].removeAt, revived.nextId);
+  assert.equal(fresh.pills.length, 1);
+  assert.equal(fresh.pills[0].count, 1);
 }
 
 // 7. Sensitive window detection, browser privacy guard & markup sanitization
@@ -492,6 +500,38 @@ finally:
 `,
   ], { encoding: "utf8" }).trim();
   assert.equal(deadlockRes, "SUDO_NO_DEADLOCK_OK");
+
+  // Regression: setuid root sudo (st_uid==0) on user-owned pts MUST be detected and unpause on exit
+  const setuidSudoRes = execFileSync("python3", [
+    "-B",
+    "-c",
+    `import fcntl, importlib.util, os, pty, time
+spec = importlib.util.spec_from_file_location("kr", ${JSON.stringify(readerPyPath)})
+kr = importlib.util.module_from_spec(spec); spec.loader.exec_module(kr)
+master, slave = pty.openpty()
+pid = os.fork()
+if pid == 0:
+    os.setsid()
+    fcntl.ioctl(slave, 0x540E, 0)
+    os.dup2(slave, 0); os.dup2(slave, 1); os.dup2(slave, 2)
+    os.close(master); os.close(slave)
+    os.execvp("sudo", ["sudo", "-k", "-p", "", "true"])
+os.close(slave)
+try:
+    time.sleep(0.25)
+    kr.query_active_window_pid = lambda _s: os.getpid()
+    assert kr.detect_terminal_auth("/fake", os.getuid()) is True, "setuid sudo not detected!"
+finally:
+    try: os.kill(pid, 9)
+    except OSError: pass
+    os.waitpid(pid, 0)
+    os.close(master)
+time.sleep(0.1)
+assert kr.detect_terminal_auth("/fake", os.getuid()) is False, "sudo exit did not clear auth!"
+print("SETUID_SUDO_OK")
+`,
+  ], { encoding: "utf8" }).trim();
+  assert.equal(setuidSudoRes, "SETUID_SUDO_OK");
 }
 
 console.log("All OmaKeyCastr tests passed.");
