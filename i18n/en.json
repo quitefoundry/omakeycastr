@@ -87,6 +87,7 @@
   "popup.perm.cancelled.title": "Authorization cancelled",
   "popup.perm.cancelled.body": "Capture was not started because session authorization was cancelled or denied. Toggle casting on to try again.",
   "popup.perm.helpercancelled.body": "Continuing in shortcuts-only mode because authorization was cancelled or denied. Click Recheck to try again.",
+  "popup.perm.highlighthint": "Click the highlighted button to enable All Keys.",
   "popup.perm.reason": "Diagnostic: %1",
   "popup.perm.recheck": "Recheck",
   "popup.perm.rechecking": "Checking…",

@@ -35,15 +35,16 @@ omarchy bar put io.github.quitefoundry.omakeycastr --section right
 - **Middle-click `⌘`** (or click **Test Bezel**) to preview a bezel.
 
 ### 3. Optional: enable `All Keys` typing & mouse/touch ripples
-Default keyboard shortcuts already work with zero extra setup. On systems without direct `/dev/input/event*` read access, install the standalone stdlib-only helper (`keycastr-evdev-helper.py`) as root-owned and non-writable (review it first):
+Default keyboard shortcuts already work with zero extra setup. On systems without direct `/dev/input/event*` read access, install the standalone stdlib-only helper (`keycastr-evdev-helper.py`) as root-owned and non-writable (review it first), then pop open the **Display** tab with **All Keys** highlighted:
 
 ```bash
 sudo install -D -o root -g root -m 0755 \
   ~/.config/omarchy/plugins/io.github.quitefoundry.omakeycastr/keycastr-evdev-helper.py \
-  /usr/lib/omakeycastr/keycastr-evdev-helper.py
+  /usr/lib/omakeycastr/keycastr-evdev-helper.py \
+  && omarchy-shell io.github.quitefoundry.omakeycastr setupAllKeys
 ```
 
-After running the command, open the popup and click **Recheck** (or click **All Keys** / a mouse mode again, or toggle capture **OFF → ON**). OmaKeyCastr verifies root ownership and immutability, then opens the one-time centered `pkexec` authorization prompt to enable the private helper. If you cancel, shortcuts-only mode keeps running and you can click **Recheck** anytime to try again.
+Click the highlighted **All Keys** button (or **Recheck** if already selected) to approve the one-time centered `pkexec` prompt. If you cancel, shortcuts-only mode keeps running and you can click **Recheck**, click **All Keys** / a mouse mode, or toggle capture **OFF → ON** anytime to try again.
 
 ### 4. Optional: bind a global toggle shortcut
 Click **Copy IPC** inside the **General** tab, or add this line to `~/.config/hypr/bindings.conf` (or `bindings.lua`):

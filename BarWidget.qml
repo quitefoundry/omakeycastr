@@ -32,6 +32,7 @@ BarWidget {
   property bool userInitiatedCasting: false
   property bool userClickedRecheck: false
   property bool pendingActivateHelperOnCheck: false
+  property bool highlightAllKeys: false
   property bool sessionAllowPkexec: false
   property int busRecoverAttempts: 0
   property bool sessionStartPaused: false
@@ -151,6 +152,10 @@ BarWidget {
   readonly property bool useHyprlandBus: root.luaBusSupported && !root.useEvdevBackend
   readonly property bool wantLuaSub: root.primarySettled && root.casting && !root.effectivePaused && root.useHyprlandBus && !root.authCancelled && root.socket2PolicySafe && readerProc.running
   readonly property bool mouseNeedsOptionalHelper: (root.wantsPrivateEvdev || root.socket2PolicyUnsafe) && root.useHyprlandBus && !root.directEvdevAvailable
+  readonly property bool highlightRecheckTarget: root.highlightAllKeys
+    && ((root.visualizer === "svelte" && root.svelteDisplayAll)
+      || (root.visualizer === "minimal" && root.minimalDisplayAll)
+      || root.helperAuthCancelled)
   // Effective-XKB in-compositor filter + private unlinked FIFO + generation-fenced lease:
   // - Keycodes are NEVER broadcast to Hyprland's shared socket2 IPC (no hl.dsp.event).
   // - keycastr-reader.py creates a 0600 FIFO inside a 0700 directory in $XDG_RUNTIME_DIR
@@ -611,8 +616,19 @@ BarWidget {
     } catch (e) {}
   }
 
+  function openAllKeysSetup() {
+    root.activeTab = "display"
+    bodyScroll.contentY = 0
+    root.open()
+    if (!root.directEvdevAvailable && !checkProc.running) {
+      checkProc.running = true
+    }
+    root.highlightAllKeys = !(root.useEvdevBackend && root.wantsPrivateEvdev)
+  }
+
   function activateHelperByUser() {
     root.pendingActivateHelperOnCheck = false
+    root.highlightAllKeys = false
     root.authCancelled = false
     root.helperAuthCancelled = false
     root.helperMissing = false
@@ -678,6 +694,7 @@ BarWidget {
     } else {
       root.userInitiatedCasting = false
       root.pendingActivateHelperOnCheck = false
+      root.highlightAllKeys = false
       root.busRecoverAttempts = 0
       busRecoverTimer.stop()
       root.sessionAllowPkexec = false
@@ -745,6 +762,7 @@ BarWidget {
 
   function recheckPermissions() {
     root.statusError = ""
+    root.highlightAllKeys = false
     root.authCancelled = false
     root.helperAuthCancelled = false
     root.helperMissing = false
@@ -1047,6 +1065,7 @@ BarWidget {
       clearPills()
       root.userInitiatedCasting = false
       root.pendingActivateHelperOnCheck = false
+      root.highlightAllKeys = false
       root.busRecoverAttempts = 0
       busRecoverTimer.stop()
       root.sessionAllowPkexec = false
@@ -1070,6 +1089,10 @@ BarWidget {
         root.helperOptInActive = false
       }
     }
+  }
+
+  onUseEvdevBackendChanged: {
+    if (useEvdevBackend && root.wantsPrivateEvdev) root.highlightAllKeys = false
   }
 
   onWantLuaSubChanged: syncLuaSub()
@@ -1474,6 +1497,7 @@ BarWidget {
         function start(): void { root.setCasting(true) }
         function stop(): void { root.setCasting(false) }
         function open(): void { root.open() }
+        function setupAllKeys(): void { root.openAllKeysSetup() }
         function openTab(tab: string): void {
           root.activeTab = tab === "general" ? "general" : "display"
           bodyScroll.contentY = 0
@@ -1524,6 +1548,7 @@ BarWidget {
     id: strip
     property var options: []
     property string value: ""
+    property string highlightValue: ""
     required property color foreground
     required property color accent
     required property string fontFamily
@@ -1549,6 +1574,24 @@ BarWidget {
         horizontalPadding: Commons.Style.space(6)
         verticalPadding: Commons.Style.space(4)
         onClicked: strip.chosen(optBtn.modelData.value)
+
+        Rectangle {
+          id: optHighlight
+          readonly property bool pulsing: strip.highlightValue !== "" && strip.highlightValue === optBtn.modelData.value
+          visible: pulsing
+          anchors.fill: parent
+          anchors.margins: -Math.max(1, Commons.Style.space(2))
+          radius: Commons.Style.cornerRadius
+          color: "transparent"
+          border.width: Math.max(2, Commons.Style.space(2))
+          border.color: strip.accent
+          SequentialAnimation on opacity {
+            running: optHighlight.pulsing && root.popupOpen
+            loops: Animation.Infinite
+            NumberAnimation { from: 1.0; to: 0.35; duration: 550; easing.type: Easing.InOutSine }
+            NumberAnimation { from: 0.35; to: 1.0; duration: 550; easing.type: Easing.InOutSine }
+          }
+        }
       }
     }
   }
@@ -1572,7 +1615,9 @@ BarWidget {
       || minRadiusSlider.dragging
 
     onOpenChanged: {
-      if (open && root.isPrimaryHost && !checkProc.running && (!root.casting || (!root.directEvdevAvailable && root.wantsPrivateEvdev && !root.helperInstalled))) {
+      if (!open) {
+        root.highlightAllKeys = false
+      } else if (root.isPrimaryHost && !checkProc.running && (!root.casting || (!root.directEvdevAvailable && root.wantsPrivateEvdev && !root.helperInstalled))) {
         checkProc.running = true
       }
     }
@@ -1728,6 +1773,7 @@ BarWidget {
             Row {
               spacing: Commons.Style.space(8)
               Button {
+                id: recheckBtn
                 text: checkProc.running ? strings.t("popup.perm.rechecking") : strings.t("popup.perm.recheck")
                 bordered: true
                 foreground: root.panelTextColor
@@ -1735,6 +1781,22 @@ BarWidget {
                 fontFamily: root.panelFontFamily
                 fontSize: Commons.Style.font.caption
                 onClicked: root.recheckPermissions()
+
+                Rectangle {
+                  visible: root.highlightRecheckTarget
+                  anchors.fill: parent
+                  anchors.margins: -Math.max(1, Commons.Style.space(2))
+                  radius: Commons.Style.cornerRadius
+                  color: "transparent"
+                  border.width: Math.max(2, Commons.Style.space(2))
+                  border.color: root.panelAccentColor
+                  SequentialAnimation on opacity {
+                    running: root.highlightRecheckTarget && root.popupOpen
+                    loops: Animation.Infinite
+                    NumberAnimation { from: 1.0; to: 0.35; duration: 550; easing.type: Easing.InOutSine }
+                    NumberAnimation { from: 0.35; to: 1.0; duration: 550; easing.type: Easing.InOutSine }
+                  }
+                }
               }
             }
           }
@@ -1753,7 +1815,9 @@ BarWidget {
             { value: "general", label: strings.t("popup.tab.general") }
           ]
           onChosen: function(val) {
-            root.activeTab = val === "general" ? "general" : "display"
+            const nextTab = val === "general" ? "general" : "display"
+            if (nextTab !== "display") root.highlightAllKeys = false
+            root.activeTab = nextTab
             bodyScroll.contentY = 0
           }
         }
@@ -1868,6 +1932,7 @@ BarWidget {
               accent: root.panelAccentColor
               fontFamily: root.panelFontFamily
               value: root.displayMode
+              highlightValue: root.highlightAllKeys && !root.highlightRecheckTarget ? "all" : ""
               options: [
                 { value: "command", label: strings.t("popup.mode.command") },
                 { value: "modified", label: strings.t("popup.mode.modified") },
@@ -1877,8 +1942,23 @@ BarWidget {
                 const nextMode = Model.normalizeDisplayMode(val)
                 root.displayMode = nextMode
                 root.saveState()
-                if (nextMode === "all") root.requestPrivateCaptureByUser()
+                if (nextMode === "all") {
+                  root.highlightAllKeys = false
+                  root.requestPrivateCaptureByUser()
+                }
               }
+            }
+
+            Text {
+              visible: root.highlightAllKeys && !root.highlightRecheckTarget && root.visualizer === "default"
+              textFormat: Text.PlainText
+              width: parent.width
+              wrapMode: Text.WordWrap
+              text: strings.t("popup.perm.highlighthint")
+              color: root.panelAccentColor
+              font.family: root.panelFontFamily
+              font.pixelSize: Commons.Style.font.caption
+              font.bold: true
             }
 
             Row {
@@ -1912,34 +1992,76 @@ BarWidget {
           }
 
           // SVELTE-SPECIFIC CONTROL
-          Row {
+          Column {
             visible: root.visualizer === "svelte"
             width: parent.width
-            spacing: Commons.Style.space(8)
+            spacing: Commons.Style.space(3)
 
-            Text {
-              textFormat: Text.PlainText
-              width: parent.width - svelteAllSwitch.implicitWidth - Commons.Style.space(8)
-              anchors.verticalCenter: parent.verticalCenter
-              text: strings.t("popup.toggle.svelteall")
-              color: root.panelTextColor
-              font.family: root.panelFontFamily
-              font.pixelSize: Commons.Style.font.caption
+            Item {
+              width: parent.width
+              implicitHeight: Math.max(svelteAllText.implicitHeight, svelteAllSwitch.implicitHeight)
+
+              Row {
+                anchors.fill: parent
+                spacing: Commons.Style.space(8)
+
+                Text {
+                  id: svelteAllText
+                  textFormat: Text.PlainText
+                  width: parent.width - svelteAllSwitch.implicitWidth - Commons.Style.space(8)
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: strings.t("popup.toggle.svelteall")
+                  color: root.panelTextColor
+                  font.family: root.panelFontFamily
+                  font.pixelSize: Commons.Style.font.caption
+                }
+
+                ToggleSwitch {
+                  id: svelteAllSwitch
+                  anchors.verticalCenter: parent.verticalCenter
+                  trackHeight: Math.max(18, Math.round(Commons.Style.spacing.controlHeight * 0.48))
+                  checked: root.svelteDisplayAll
+                  foreground: root.panelTextColor
+                  accent: root.panelAccentColor
+                  onToggled: {
+                    const nextAll = !root.svelteDisplayAll
+                    root.svelteDisplayAll = nextAll
+                    root.saveState()
+                    if (nextAll) {
+                      root.highlightAllKeys = false
+                      root.requestPrivateCaptureByUser()
+                    }
+                  }
+                }
+              }
+
+              Rectangle {
+                visible: root.highlightAllKeys && !root.highlightRecheckTarget && root.visualizer === "svelte"
+                anchors.fill: parent
+                anchors.margins: -Math.max(2, Commons.Style.space(3))
+                radius: Commons.Style.cornerRadius
+                color: "transparent"
+                border.width: Math.max(2, Commons.Style.space(2))
+                border.color: root.panelAccentColor
+                SequentialAnimation on opacity {
+                  running: root.highlightAllKeys && !root.highlightRecheckTarget && root.visualizer === "svelte" && root.popupOpen
+                  loops: Animation.Infinite
+                  NumberAnimation { from: 1.0; to: 0.35; duration: 550; easing.type: Easing.InOutSine }
+                  NumberAnimation { from: 0.35; to: 1.0; duration: 550; easing.type: Easing.InOutSine }
+                }
+              }
             }
 
-            ToggleSwitch {
-              id: svelteAllSwitch
-              anchors.verticalCenter: parent.verticalCenter
-              trackHeight: Math.max(18, Math.round(Commons.Style.spacing.controlHeight * 0.48))
-              checked: root.svelteDisplayAll
-              foreground: root.panelTextColor
-              accent: root.panelAccentColor
-              onToggled: {
-                const nextAll = !root.svelteDisplayAll
-                root.svelteDisplayAll = nextAll
-                root.saveState()
-                if (nextAll) root.requestPrivateCaptureByUser()
-              }
+            Text {
+              visible: root.highlightAllKeys && !root.highlightRecheckTarget && root.visualizer === "svelte"
+              textFormat: Text.PlainText
+              width: parent.width
+              wrapMode: Text.WordWrap
+              text: strings.t("popup.perm.highlighthint")
+              color: root.panelAccentColor
+              font.family: root.panelFontFamily
+              font.pixelSize: Commons.Style.font.caption
+              font.bold: true
             }
           }
 
@@ -2161,13 +2283,46 @@ BarWidget {
                         const nextAll = !root.minimalDisplayAll
                         root.minimalDisplayAll = nextAll
                         root.saveState()
-                        if (nextAll) root.requestPrivateCaptureByUser()
+                        if (nextAll) {
+                          root.highlightAllKeys = false
+                          root.requestPrivateCaptureByUser()
+                        }
                         return
                       }
                       root.saveState()
                     }
+
+                    Rectangle {
+                      id: minHighlight
+                      readonly property bool pulsing: minKeyBtn.modelData.key === "all" && root.highlightAllKeys && !root.highlightRecheckTarget && root.visualizer === "minimal"
+                      visible: pulsing
+                      anchors.fill: parent
+                      anchors.margins: -Math.max(1, Commons.Style.space(2))
+                      radius: Commons.Style.cornerRadius
+                      color: "transparent"
+                      border.width: Math.max(2, Commons.Style.space(2))
+                      border.color: root.panelAccentColor
+                      SequentialAnimation on opacity {
+                        running: minHighlight.pulsing && root.popupOpen
+                        loops: Animation.Infinite
+                        NumberAnimation { from: 1.0; to: 0.35; duration: 550; easing.type: Easing.InOutSine }
+                        NumberAnimation { from: 0.35; to: 1.0; duration: 550; easing.type: Easing.InOutSine }
+                      }
+                    }
                   }
                 }
+              }
+
+              Text {
+                visible: root.highlightAllKeys && !root.highlightRecheckTarget && root.visualizer === "minimal"
+                textFormat: Text.PlainText
+                width: parent.width
+                wrapMode: Text.WordWrap
+                text: strings.t("popup.perm.highlighthint")
+                color: root.panelAccentColor
+                font.family: root.panelFontFamily
+                font.pixelSize: Commons.Style.font.caption
+                font.bold: true
               }
             }
 
