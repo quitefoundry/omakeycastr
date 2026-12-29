@@ -619,6 +619,7 @@ BarWidget {
       forwardToPrimary("clearPills")
       return
     }
+    focusClearTimer.stop()
     if (root.pills.length > 0) root.pills = []
     if (root.ripples.length > 0) root.ripples = []
     pruneTimer.stop()
@@ -880,15 +881,29 @@ BarWidget {
   onEffectivePausedChanged: {
     if (!root.isPrimaryHost) return
     if (effectivePaused) {
-      clearPills()
       if (root.activeMods.length > 0) root.activeMods = []
+      if (root.sessionLocked || root.sensitiveFocused) {
+        clearPills()
+      } else if (root.pills.length > 0 || root.ripples.length > 0) {
+        // Capture pauses immediately (fail closed), but keep already-visible
+        // historical bezels for 350ms so brief window-spawn focus handoffs
+        // (e.g. Super + Enter opening a terminal) don't wipe them mid-linger.
+        focusClearTimer.restart()
+      }
       root.revokeLuaSub()
       root.clearSocket2Policy()
       sendReaderControl("pause")
-    } else if (root.wantReader) {
-      sendReaderControl("resume")
-      if (root.useHyprlandBus) sendReaderControl("reload_keymap")
+    } else {
+      focusClearTimer.stop()
+      if (root.wantReader) {
+        sendReaderControl("resume")
+        if (root.useHyprlandBus) sendReaderControl("reload_keymap")
+      }
     }
+  }
+
+  onSensitiveFocusedChanged: {
+    if (root.isPrimaryHost && sensitiveFocused) clearPills()
   }
 
   onBrowserPrivacyActiveChanged: {
@@ -897,6 +912,7 @@ BarWidget {
 
   onSessionLockedChanged: {
     if (sessionLocked) {
+      clearPills()
       root.userInitiatedCasting = false
       root.helperOptInActive = false
     } else {
@@ -931,6 +947,7 @@ BarWidget {
       root.activeMods = []
       pruneTimer.stop()
       rippleTimer.stop()
+      focusClearTimer.stop()
     } else {
       primarySettleTimer.restart()
     }
@@ -943,6 +960,7 @@ BarWidget {
     primarySettleTimer.stop()
     readerRestartTimer.stop()
     luaLeaseTimer.stop()
+    focusClearTimer.stop()
     revokeLuaSub()
     root.primarySettled = false
   }
@@ -993,6 +1011,20 @@ BarWidget {
     repeat: false
     running: false
     onTriggered: root.schedulePrune()
+  }
+
+  // Clears already-visible bezels if focus remains unknown past a brief
+  // window-launch/focus-handoff gap. Capture itself still pauses at 0ms.
+  Timer {
+    id: focusClearTimer
+    interval: 350
+    repeat: false
+    running: false
+    onTriggered: {
+      if (!root.focusKnown || root.sessionLocked || root.sensitiveFocused) {
+        root.clearPills()
+      }
+    }
   }
 
   // Only runs during the 380ms lifetime of a pointer click ripple.
