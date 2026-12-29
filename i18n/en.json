@@ -86,6 +86,7 @@
   "popup.perm.helper.body": "For security, OmaKeyCastr never executes plugin-writable files as root. After reviewing keycastr-evdev-helper.py, install it as root-owned and immutable:",
   "popup.perm.cancelled.title": "Authorization cancelled",
   "popup.perm.cancelled.body": "Capture was not started because session authorization was cancelled or denied. Toggle casting on to try again.",
+  "popup.perm.helpercancelled.body": "Continuing in shortcuts-only mode because authorization was cancelled or denied. Click Recheck to try again.",
   "popup.perm.reason": "Diagnostic: %1",
   "popup.perm.recheck": "Recheck",
   "popup.perm.rechecking": "Checking…",

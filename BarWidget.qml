@@ -22,6 +22,7 @@ BarWidget {
   property int nextRippleId: 1
   property bool authRequired: false
   property bool authCancelled: false
+  property bool helperAuthCancelled: false
   property bool helperMissing: false
   property bool helperInstalled: false
   property bool directEvdevAvailable: false
@@ -607,19 +608,40 @@ BarWidget {
     } catch (e) {}
   }
 
+  function activateHelperByUser() {
+    root.authCancelled = false
+    root.helperAuthCancelled = false
+    root.helperMissing = false
+    root.statusError = ""
+    root.readerRestartAttempts = 0
+    root.readerRetryCooldown = false
+    readerRestartTimer.stop()
+    root.userInitiatedCasting = true
+    root.sessionAllowPkexec = true
+    root.helperOptInActive = true
+    if (!root.casting) root.setCasting(true)
+  }
+
   function setCasting(enabled) {
     const want = enabled === true
     if (want) {
       root.authCancelled = false
+      root.helperAuthCancelled = false
       root.helperMissing = false
+      root.readerRestartAttempts = 0
+      root.readerRetryCooldown = false
+      readerRestartTimer.stop()
       root.userInitiatedCasting = true
       if (root.wantsPrivateEvdev && root.helperInstalled && !root.directEvdevAvailable) {
+        root.sessionAllowPkexec = true
         root.helperOptInActive = true
       }
       root.statusError = ""
     } else {
       root.userInitiatedCasting = false
+      root.sessionAllowPkexec = false
       root.helperOptInActive = false
+      root.helperAuthCancelled = false
       root.terminalAuthPaused = false
       clearPills()
       root.activeMods = []
@@ -681,13 +703,16 @@ BarWidget {
   }
 
   function recheckPermissions() {
-    if (checkProc.running) return
     root.statusError = ""
     root.authCancelled = false
+    root.helperAuthCancelled = false
     root.helperMissing = false
     root.socket2PolicyReason = ""
+    root.readerRestartAttempts = 0
+    root.readerRetryCooldown = false
+    readerRestartTimer.stop()
     root.userClickedRecheck = true
-    checkProc.running = true
+    if (!checkProc.running) checkProc.running = true
   }
 
   function copyIpcCommand() {
@@ -767,26 +792,34 @@ BarWidget {
     }
   }
 
-  function handleReaderLine(line) {
+  function handleReaderLine(line, fromCheck) {
+    const isCheck = fromCheck === true
     const obj = Model.parseReaderLine(line)
     if (!obj) return
     if (obj.type === "status") {
+      const wasUserRecheck = isCheck && root.userClickedRecheck
+      if (isCheck) root.userClickedRecheck = false
       if (obj.evdevAvailable !== undefined && obj.mode !== "hyprland-bus") {
         root.directEvdevAvailable = obj.evdevAvailable === true
       }
       if (obj.helperInstalled !== undefined) root.helperInstalled = obj.helperInstalled === true
       if (obj.ok === true) {
-        root.readerRestartAttempts = 0
         root.authRequired = false
         root.authCancelled = false
         root.helperMissing = false
         root.statusError = ""
-        root.readerMode = Model.sanitizeText(obj.mode || "", 24)
-        root.deviceCount = Number(obj.devices || 0)
+        if (!isCheck) {
+          root.readerRestartAttempts = 0
+          root.readerMode = Model.sanitizeText(obj.mode || "", 24)
+          root.deviceCount = Number(obj.devices || 0)
+          if (obj.mode !== "hyprland-bus") root.helperAuthCancelled = false
+        }
         root.activeLayout = Model.sanitizeText(obj.layout || "us", 24)
       } else if (obj.reason === "helper_not_installed") {
         root.helperMissing = !root.luaBusSupported
         root.authRequired = false
+        root.helperAuthCancelled = false
+        root.sessionAllowPkexec = false
         root.helperOptInActive = false
         if (!root.luaBusSupported) {
           root.userInitiatedCasting = false
@@ -794,27 +827,30 @@ BarWidget {
           if (root.casting) root.casting = false
         }
       } else if (obj.reason === "pkexec_required") {
+        if (!isCheck && root.readerCommandRestarting) return
         root.helperMissing = false
         root.authRequired = true
         root.statusError = Model.sanitizeText(obj.detail || "", 160)
-        if (root.userClickedRecheck) {
-          root.userClickedRecheck = false
-          if (root.wantsPrivateEvdev && !root.directEvdevAvailable && !root.authCancelled) {
-            root.userInitiatedCasting = true
-            root.helperOptInActive = true
-            if (!root.casting) root.setCasting(true)
+        if (isCheck) {
+          if (wasUserRecheck && root.wantsPrivateEvdev && !root.directEvdevAvailable && !root.authCancelled) {
+            root.activateHelperByUser()
           }
+        } else {
+          // Never crash-loop readerProc if pkexec wasn't explicitly authorized for this spawn.
+          root.sessionAllowPkexec = false
+          root.helperOptInActive = false
         }
       } else if (obj.reason === "auth_cancelled") {
-        root.userClickedRecheck = false
+        if (!isCheck && root.readerCommandRestarting) return
         root.authRequired = true
         root.authCancelled = !root.luaBusSupported
+        root.helperAuthCancelled = root.luaBusSupported
+        root.sessionAllowPkexec = false
         root.helperOptInActive = false
         root.userInitiatedCasting = false
         root.statusError = Model.sanitizeText(obj.detail || "Authorization cancelled.", 160)
         if (!root.luaBusSupported && root.casting) root.casting = false
       } else {
-        root.userClickedRecheck = false
         root.statusError = Model.sanitizeText(obj.detail || obj.reason || "Input reader error", 160)
         if (root.useHyprlandBus) {
           root.revokeLuaSub()
@@ -962,6 +998,7 @@ BarWidget {
     if (sessionLocked) {
       clearPills()
       root.userInitiatedCasting = false
+      root.sessionAllowPkexec = false
       root.helperOptInActive = false
     } else {
       root.readerRestartAttempts = 0
@@ -971,13 +1008,15 @@ BarWidget {
   }
 
   onWantsPrivateEvdevChanged: {
-    if (root.wantsPrivateEvdev && !root.directEvdevAvailable && !checkProc.running) {
+    if (root.primarySettled && root.isPrimaryHost && root.wantsPrivateEvdev && !root.directEvdevAvailable && !checkProc.running) {
       checkProc.running = true
     }
-    if (root.casting && root.wantsPrivateEvdev && root.helperInstalled && !root.directEvdevAvailable && !root.authCancelled) {
-      root.helperOptInActive = true
-    } else if (!root.wantsPrivateEvdev && root.helperOptInActive) {
-      root.helperOptInActive = false
+    if (!root.wantsPrivateEvdev) {
+      root.helperAuthCancelled = false
+      if (root.helperOptInActive || root.sessionAllowPkexec) {
+        root.sessionAllowPkexec = false
+        root.helperOptInActive = false
+      }
     }
   }
 
@@ -1036,11 +1075,14 @@ BarWidget {
   }
 
   onReaderCommandChanged: {
-    if (root.wantReader && readerProc.running) {
+    if (!root.wantReader) return
+    root.readerRestartAttempts = 0
+    root.readerRetryCooldown = false
+    readerRestartTimer.stop()
+    if (readerProc.running) {
       root.revokeLuaSub()
       root.clearSocket2Policy()
       root.sessionStartPaused = root.effectivePaused
-      root.readerRestartAttempts = 0
       root.readerCommandRestarting = true
     }
   }
@@ -1160,7 +1202,7 @@ BarWidget {
       if (root.effectivePaused) root.sendReaderControl("pause")
     }
     stdout: SplitParser {
-      onRead: function(line) { root.handleReaderLine(line) }
+      onRead: function(line) { root.handleReaderLine(line, false) }
     }
     stderr: SplitParser {
       onRead: function(line) { console.warn("omakeycastr reader:", line) }
@@ -1284,7 +1326,10 @@ BarWidget {
     running: false
     command: ["python3", root.readerPath, "--check"]
     stdout: SplitParser {
-      onRead: function(line) { root.handleReaderLine(line) }
+      onRead: function(line) { root.handleReaderLine(line, true) }
+    }
+    onExited: function(exitCode) {
+      if (exitCode !== 0) root.userClickedRecheck = false
     }
   }
 
@@ -1445,7 +1490,7 @@ BarWidget {
       || minRadiusSlider.dragging
 
     onOpenChanged: {
-      if (open && root.isPrimaryHost && !root.casting && !checkProc.running) {
+      if (open && root.isPrimaryHost && !checkProc.running && (!root.casting || (!root.directEvdevAvailable && root.wantsPrivateEvdev && !root.helperInstalled))) {
         checkProc.running = true
       }
     }
@@ -1530,12 +1575,12 @@ BarWidget {
         // Optional mouse/touch helper notice / non-Lua fallback notice / cancelled notice
         BorderSurface {
           id: permBanner
-          visible: root.helperMissing || root.authCancelled || (root.mouseNeedsOptionalHelper && !root.casting) || (root.mouseNeedsOptionalHelper && root.casting && !root.helperInstalled)
+          visible: root.helperMissing || root.authCancelled || root.helperAuthCancelled || root.mouseNeedsOptionalHelper
           width: parent.width
           radius: Commons.Style.cornerRadius
           padding: Commons.Style.space(10)
-          color: Commons.Util.alpha((root.authCancelled || root.helperMissing) ? root.panelUrgentColor : root.panelAccentColor, 0.12)
-          borderSpec: Commons.Border.flat(Commons.Util.alpha((root.authCancelled || root.helperMissing) ? root.panelUrgentColor : root.panelAccentColor, 0.55), Math.max(1, Commons.Style.space(1)))
+          color: Commons.Util.alpha((root.authCancelled || root.helperAuthCancelled || root.helperMissing) ? root.panelUrgentColor : root.panelAccentColor, 0.12)
+          borderSpec: Commons.Border.flat(Commons.Util.alpha((root.authCancelled || root.helperAuthCancelled || root.helperMissing) ? root.panelUrgentColor : root.panelAccentColor, 0.55), Math.max(1, Commons.Style.space(1)))
           implicitHeight: permCol.implicitHeight + Commons.Style.space(20)
 
           Column {
@@ -1550,10 +1595,10 @@ BarWidget {
               wrapMode: Text.WordWrap
               text: root.helperMissing
                 ? strings.t("popup.perm.helper.title")
-                : (root.authCancelled
+                : ((root.authCancelled || root.helperAuthCancelled)
                   ? strings.t("popup.perm.cancelled.title")
                   : (root.helperInstalled ? strings.t("popup.perm.title") : strings.t("popup.perm.optional.title")))
-              color: (root.authCancelled || root.helperMissing) ? root.panelUrgentColor : root.panelAccentColor
+              color: (root.authCancelled || root.helperAuthCancelled || root.helperMissing) ? root.panelUrgentColor : root.panelAccentColor
               font.family: root.panelFontFamily
               font.pixelSize: Commons.Style.font.bodySmall
               font.bold: true
@@ -1567,7 +1612,9 @@ BarWidget {
                 ? strings.t("popup.perm.helper.body")
                 : (root.authCancelled
                   ? strings.t("popup.perm.cancelled.body")
-                  : (root.helperInstalled ? strings.t("popup.perm.body") : strings.t("popup.perm.optional.body")))
+                  : (root.helperAuthCancelled
+                    ? strings.t("popup.perm.helpercancelled.body")
+                    : (root.helperInstalled ? strings.t("popup.perm.body") : strings.t("popup.perm.optional.body"))))
               color: root.panelTextColor
               font.family: root.panelFontFamily
               font.pixelSize: Commons.Style.font.caption
@@ -1709,8 +1756,12 @@ BarWidget {
                   horizontalPadding: Commons.Style.space(6)
                   verticalPadding: Commons.Style.space(4)
                   onClicked: {
-                    root.mouseMode = Model.normalizeMouseMode(mouseBtn.modelData.value)
+                    const nextMouse = Model.normalizeMouseMode(mouseBtn.modelData.value)
+                    root.mouseMode = nextMouse
                     root.saveState()
+                    if (nextMouse !== "none" && root.casting && root.helperInstalled && !root.directEvdevAvailable) {
+                      root.activateHelperByUser()
+                    }
                   }
                 }
               }
@@ -1743,8 +1794,12 @@ BarWidget {
                 { value: "all", label: strings.t("popup.mode.all") }
               ]
               onChosen: function(val) {
-                root.displayMode = Model.normalizeDisplayMode(val)
+                const nextMode = Model.normalizeDisplayMode(val)
+                root.displayMode = nextMode
                 root.saveState()
+                if (nextMode === "all" && root.casting && root.helperInstalled && !root.directEvdevAvailable) {
+                  root.activateHelperByUser()
+                }
               }
             }
 
@@ -1802,8 +1857,12 @@ BarWidget {
               foreground: root.panelTextColor
               accent: root.panelAccentColor
               onToggled: {
-                root.svelteDisplayAll = !root.svelteDisplayAll
+                const nextAll = !root.svelteDisplayAll
+                root.svelteDisplayAll = nextAll
                 root.saveState()
+                if (nextAll && root.casting && root.helperInstalled && !root.directEvdevAvailable) {
+                  root.activateHelperByUser()
+                }
               }
             }
           }
@@ -2022,7 +2081,15 @@ BarWidget {
                     onClicked: {
                       if (minKeyBtn.modelData.key === "mods") root.minimalDisplayModifiers = !root.minimalDisplayModifiers
                       else if (minKeyBtn.modelData.key === "special") root.minimalDisplaySpecial = !root.minimalDisplaySpecial
-                      else root.minimalDisplayAll = !root.minimalDisplayAll
+                      else {
+                        const nextAll = !root.minimalDisplayAll
+                        root.minimalDisplayAll = nextAll
+                        root.saveState()
+                        if (nextAll && root.casting && root.helperInstalled && !root.directEvdevAvailable) {
+                          root.activateHelperByUser()
+                        }
+                        return
+                      }
                       root.saveState()
                     }
                   }
