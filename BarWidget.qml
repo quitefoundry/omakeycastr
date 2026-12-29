@@ -31,7 +31,9 @@ BarWidget {
   property bool helperOptInActive: false
   property bool userInitiatedCasting: false
   property bool userClickedRecheck: false
+  property bool pendingActivateHelperOnCheck: false
   property bool sessionAllowPkexec: false
+  property int busRecoverAttempts: 0
   property bool sessionStartPaused: false
   property string readerMode: ""
   property string pendingLua: ""
@@ -92,6 +94,7 @@ BarWidget {
   readonly property bool isPrimaryHost: !!root.bar && (peerWidgets.length === 0 || peerWidgets[0] === root)
   readonly property string focusedScreenName: Hyprland.focusedMonitor ? String(Hyprland.focusedMonitor.name || "") : ""
 
+  property string ipcActiveAddress: ""
   property string ipcActiveClass: ""
   property string ipcActiveTitle: ""
   property bool ipcFocusSeeded: false
@@ -609,6 +612,7 @@ BarWidget {
   }
 
   function activateHelperByUser() {
+    root.pendingActivateHelperOnCheck = false
     root.authCancelled = false
     root.helperAuthCancelled = false
     root.helperMissing = false
@@ -622,12 +626,40 @@ BarWidget {
     if (!root.casting) root.setCasting(true)
   }
 
+  function requestPrivateCaptureByUser() {
+    if (!root.casting || root.directEvdevAvailable) return
+    if (root.helperInstalled) {
+      root.activateHelperByUser()
+      return
+    }
+    // helperInstalled may be stale if the user just ran `sudo install` in a terminal.
+    root.statusError = ""
+    root.authCancelled = false
+    root.helperAuthCancelled = false
+    root.helperMissing = false
+    root.readerRestartAttempts = 0
+    root.readerRetryCooldown = false
+    readerRestartTimer.stop()
+    root.pendingActivateHelperOnCheck = true
+    if (!checkProc.running) checkProc.running = true
+  }
+
+  function scheduleBusRecovery() {
+    if (!root.isPrimaryHost || !root.wantReader || !root.useHyprlandBus || root.effectivePaused || root.socket2PolicyUnsafe) return
+    if (root.busRecoverAttempts >= 3 || busRecoverTimer.running) return
+    root.busRecoverAttempts++
+    busRecoverTimer.restart()
+  }
+
   function setCasting(enabled) {
     const want = enabled === true
     if (want) {
       root.authCancelled = false
       root.helperAuthCancelled = false
       root.helperMissing = false
+      root.pendingActivateHelperOnCheck = false
+      root.busRecoverAttempts = 0
+      busRecoverTimer.stop()
       root.readerRestartAttempts = 0
       root.readerRetryCooldown = false
       readerRestartTimer.stop()
@@ -639,6 +671,9 @@ BarWidget {
       root.statusError = ""
     } else {
       root.userInitiatedCasting = false
+      root.pendingActivateHelperOnCheck = false
+      root.busRecoverAttempts = 0
+      busRecoverTimer.stop()
       root.sessionAllowPkexec = false
       root.helperOptInActive = false
       root.helperAuthCancelled = false
@@ -797,8 +832,11 @@ BarWidget {
     const obj = Model.parseReaderLine(line)
     if (!obj) return
     if (obj.type === "status") {
-      const wasUserRecheck = isCheck && root.userClickedRecheck
-      if (isCheck) root.userClickedRecheck = false
+      const wasUserRecheck = isCheck && (root.userClickedRecheck || root.pendingActivateHelperOnCheck)
+      if (isCheck) {
+        root.userClickedRecheck = false
+        root.pendingActivateHelperOnCheck = false
+      }
       if (obj.evdevAvailable !== undefined && obj.mode !== "hyprland-bus") {
         root.directEvdevAvailable = obj.evdevAvailable === true
       }
@@ -880,6 +918,8 @@ BarWidget {
         root.socket2DeviceLayouts = (obj.deviceLayouts && typeof obj.deviceLayouts === "object") ? obj.deviceLayouts : ({})
         root.socket2PolicyUnsafe = false
         root.socket2PolicyReason = ""
+        root.busRecoverAttempts = 0
+        busRecoverTimer.stop()
         root.socket2Policy = obj
         if (root.isPrimaryHost && root.wantLuaSub && (wasRegistered ? changed : !root.luaSubRegistered)) {
           registerLuaSubWithPolicy()
@@ -887,7 +927,9 @@ BarWidget {
       } else {
         root.revokeLuaSub()
         root.clearSocket2Policy()
-        if (obj.reason !== "private_transport_closed") {
+        if (obj.reason === "private_transport_closed" || obj.reason === "private_transport_error" || obj.reason === "transport_handshake_timeout") {
+          root.scheduleBusRecovery()
+        } else {
           root.socket2PolicyUnsafe = true
           root.socket2PolicyReason = Model.sanitizeText(obj.reason || "", 48)
         }
@@ -998,6 +1040,9 @@ BarWidget {
     if (sessionLocked) {
       clearPills()
       root.userInitiatedCasting = false
+      root.pendingActivateHelperOnCheck = false
+      root.busRecoverAttempts = 0
+      busRecoverTimer.stop()
       root.sessionAllowPkexec = false
       root.helperOptInActive = false
     } else {
@@ -1012,6 +1057,7 @@ BarWidget {
       checkProc.running = true
     }
     if (!root.wantsPrivateEvdev) {
+      root.pendingActivateHelperOnCheck = false
       root.helperAuthCancelled = false
       if (root.helperOptInActive || root.sessionAllowPkexec) {
         root.sessionAllowPkexec = false
@@ -1047,6 +1093,7 @@ BarWidget {
   Component.onDestruction: {
     primarySettleTimer.stop()
     readerRestartTimer.stop()
+    busRecoverTimer.stop()
     luaLeaseTimer.stop()
     focusClearTimer.stop()
     focusPauseTimer.stop()
@@ -1170,6 +1217,20 @@ BarWidget {
     onTriggered: root.readerRetryCooldown = false
   }
 
+  // Bounded recovery if the private FIFO transport drops or a lease ack times out
+  // under heavy window-launch load. Never retries unsafe keyboard policies.
+  Timer {
+    id: busRecoverTimer
+    interval: 900
+    repeat: false
+    running: false
+    onTriggered: {
+      if (root.isPrimaryHost && root.wantReader && root.useHyprlandBus && !root.effectivePaused && !root.socket2PolicyUnsafe && !root.socket2PolicySafe) {
+        root.sendReaderControl("reload_keymap")
+      }
+    }
+  }
+
   // Verifies attached keyboards via the reader before renewing the Hyprland Lua
   // listener lease. Never renews from cached policy; if a prior check_policy
   // went unanswered or the policy changed/failed, revokes or re-registers.
@@ -1183,6 +1244,7 @@ BarWidget {
       if (root.pendingPolicyNonce !== "") {
         root.revokeLuaSub()
         root.clearSocket2Policy()
+        root.scheduleBusRecovery()
         return
       }
       const nonce = root.nextPolicyNonce()
@@ -1267,23 +1329,34 @@ BarWidget {
         const comma = raw.indexOf(",")
         const cls = comma === -1 ? raw : raw.slice(0, comma)
         const ttl = comma === -1 ? "" : raw.slice(comma + 1)
+        const changed = cls !== root.ipcActiveClass || ttl !== root.ipcActiveTitle
         root.ipcActiveClass = cls
         root.ipcActiveTitle = ttl
         root.ipcFocusSeeded = true
+        if (changed && root.terminalAuthPaused) root.sendReaderControl("check_auth")
         return
       }
       if (event.name === "windowtitlev2") {
         const raw = String(event.data || "")
         const comma = raw.indexOf(",")
-        if (comma !== -1 && root.hyprIpcObj && String(root.hyprIpcObj.address || "").replace(/^0x/, "") === raw.slice(0, comma).replace(/^0x/, "")) {
+        const addr = comma === -1 ? "" : raw.slice(0, comma).replace(/^0x/, "")
+        const curAddr = root.ipcActiveAddress !== ""
+          ? root.ipcActiveAddress
+          : (root.hyprIpcObj ? String(root.hyprIpcObj.address || "").replace(/^0x/, "") : "")
+        if (comma !== -1 && curAddr !== "" && curAddr === addr) {
           root.ipcActiveTitle = raw.slice(comma + 1)
         }
         return
       }
-      if (event.name === "activewindowv2" && String(event.data || "").trim() === "") {
-        root.ipcActiveClass = ""
-        root.ipcActiveTitle = ""
-        root.ipcFocusSeeded = true
+      if (event.name === "activewindowv2") {
+        const addr = String(event.data || "").trim().replace(/^0x/, "")
+        root.ipcActiveAddress = addr
+        if (addr === "") {
+          root.ipcActiveClass = ""
+          root.ipcActiveTitle = ""
+          root.ipcFocusSeeded = true
+          if (root.terminalAuthPaused) root.sendReaderControl("check_auth")
+        }
         return
       }
       if (root.useHyprlandBus && event.name === "activelayout") {
@@ -1329,7 +1402,10 @@ BarWidget {
       onRead: function(line) { root.handleReaderLine(line, true) }
     }
     onExited: function(exitCode) {
-      if (exitCode !== 0) root.userClickedRecheck = false
+      if (exitCode !== 0) {
+        root.userClickedRecheck = false
+        root.pendingActivateHelperOnCheck = false
+      }
     }
   }
 
@@ -1759,9 +1835,7 @@ BarWidget {
                     const nextMouse = Model.normalizeMouseMode(mouseBtn.modelData.value)
                     root.mouseMode = nextMouse
                     root.saveState()
-                    if (nextMouse !== "none" && root.casting && root.helperInstalled && !root.directEvdevAvailable) {
-                      root.activateHelperByUser()
-                    }
+                    if (nextMouse !== "none") root.requestPrivateCaptureByUser()
                   }
                 }
               }
@@ -1797,9 +1871,7 @@ BarWidget {
                 const nextMode = Model.normalizeDisplayMode(val)
                 root.displayMode = nextMode
                 root.saveState()
-                if (nextMode === "all" && root.casting && root.helperInstalled && !root.directEvdevAvailable) {
-                  root.activateHelperByUser()
-                }
+                if (nextMode === "all") root.requestPrivateCaptureByUser()
               }
             }
 
@@ -1860,9 +1932,7 @@ BarWidget {
                 const nextAll = !root.svelteDisplayAll
                 root.svelteDisplayAll = nextAll
                 root.saveState()
-                if (nextAll && root.casting && root.helperInstalled && !root.directEvdevAvailable) {
-                  root.activateHelperByUser()
-                }
+                if (nextAll) root.requestPrivateCaptureByUser()
               }
             }
           }
@@ -2085,9 +2155,7 @@ BarWidget {
                         const nextAll = !root.minimalDisplayAll
                         root.minimalDisplayAll = nextAll
                         root.saveState()
-                        if (nextAll && root.casting && root.helperInstalled && !root.directEvdevAvailable) {
-                          root.activateHelperByUser()
-                        }
+                        if (nextAll) root.requestPrivateCaptureByUser()
                         return
                       }
                       root.saveState()

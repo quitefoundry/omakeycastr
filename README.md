@@ -43,7 +43,7 @@ sudo install -D -o root -g root -m 0755 \
   /usr/lib/omakeycastr/keycastr-evdev-helper.py
 ```
 
-After running the command, open the popup and click **Recheck**. OmaKeyCastr verifies root ownership and immutability, then switches to the private helper (one-time `pkexec` prompt when casting).
+After running the command, open the popup and click **Recheck** (or click **All Keys** / a mouse mode again). OmaKeyCastr verifies root ownership and immutability, then opens the one-time centered `pkexec` authorization prompt to enable the private helper. If you cancel, shortcuts-only mode keeps running and you can click **Recheck** anytime to try again.
 
 ### 4. Optional: bind a global toggle shortcut
 Click **Copy IPC** inside the **General** tab, or add this line to `~/.config/hypr/bindings.conf` (or `bindings.lua`):

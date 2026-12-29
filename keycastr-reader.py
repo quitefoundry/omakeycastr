@@ -1734,7 +1734,9 @@ def main() -> int:
 
     def refresh_terminal_auth(now_mono: float | None = None, force: bool = False, is_repeat: bool = False) -> bool:
         nonlocal sock_path, terminal_auth_paused, last_auth_check_mono
-        if host_paused:
+        # Never deadlock on host_paused when terminal_auth itself caused the pause:
+        # keep polling so exit from sudo/ssh/etc. always emits paused:false.
+        if host_paused and not terminal_auth_paused:
             return True
         now = time.monotonic() if now_mono is None else now_mono
         if not force and not terminal_auth_paused and now > enter_grace_until and last_auth_check_mono >= 0.0:
@@ -1780,11 +1782,13 @@ def main() -> int:
         reset_xkb_modifiers()
 
     def set_host_paused(next_paused: bool) -> None:
-        nonlocal host_paused, last_probe
+        nonlocal host_paused, last_probe, last_auth_check_mono
         if next_paused == host_paused:
             return
         host_paused = next_paused
         clear_input_state()
+        if not host_paused:
+            last_auth_check_mono = -1.0
         if hyprland_bus:
             if host_paused:
                 close_private_fifo()
@@ -2136,7 +2140,7 @@ def main() -> int:
         ).encode("utf-8")
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                s.settimeout(0.04)
+                s.settimeout(0.15)
                 s.connect(sock_path)
                 s.sendall(cmd)
                 resp = s.recv(128).strip()
@@ -2252,6 +2256,9 @@ def main() -> int:
                     set_host_paused(True)
                 elif cmd == "resume":
                     set_host_paused(False)
+                elif cmd == "check_auth":
+                    if terminal_auth_paused:
+                        refresh_terminal_auth(force=True)
                 elif cmd == "reload_keymap":
                     reload_keymap()
                 elif (cmd == "check_policy" or cmd.startswith("check_policy ")) and hyprland_bus:
@@ -2298,7 +2305,7 @@ def main() -> int:
             try:
                 if hyprland_bus and fifo_rfd >= 0 and not fifo_ready:
                     wait_s = 0.5
-                elif terminal_auth_paused and not host_paused:
+                elif terminal_auth_paused:
                     wait_s = 0.25
                 else:
                     wait_s = 5.0
@@ -2332,7 +2339,7 @@ def main() -> int:
                 drain_private_fifo()
 
             if hyprland_bus and fifo_rfd >= 0 and not fifo_ready and fifo_created_at > 0.0:
-                if (time.monotonic() - fifo_created_at) >= 3.0:
+                if (time.monotonic() - fifo_created_at) >= 5.0:
                     close_private_fifo()
                     policy_sig = ""
                     emit({"type": "socket2_policy", "safe": False, "reason": "transport_handshake_timeout"})
@@ -2383,7 +2390,7 @@ def main() -> int:
             elif cur_boot_offset is not None:
                 last_boot_offset = cur_boot_offset
 
-            if not readable and terminal_auth_paused and not host_paused:
+            if not readable and terminal_auth_paused:
                 refresh_terminal_auth(force=True)
 
             if not hyprland_bus and not use_helper and not host_paused:

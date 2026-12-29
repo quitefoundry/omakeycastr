@@ -270,6 +270,30 @@ finally:
   assert.equal(Model.pruneRipples(rip2.ripples, 100).nextDelayMs <= 600, true);
   assert.equal(Model.pruneRipples(rip.ripples, 1500).ripples.length, 0);
   assert.equal(Model.tickPills([{ id: 1, text: "a", fadeAt: 100000, removeAt: 100500, fading: false }], 1000).nextDelayMs <= 6000, true);
+
+  // Repeated identical shortcuts pressed within lingerMs coalesce into ×N (e.g. Super + Enter ×10)
+  const repCfg = Model.normalizeConfig({ displayMode: "command", lingerMs: 2000, fadeMs: 200, maxRows: 5 });
+  let repPills = [];
+  let repNextId = 1;
+  let repT = 1000;
+  for (let i = 0; i < 10; i++) {
+    repPills = Model.tickPills(repPills, repT).pills;
+    const rr = Model.pushEvent(repPills, { type: "key", key: "Return", mods: ["super"], special: true }, repCfg, repT, repNextId);
+    repPills = rr.pills;
+    repNextId = rr.nextId;
+    repT += 1100;
+  }
+  assert.equal(repPills.length, 1);
+  assert.equal(repPills[0].text, "Super + Enter");
+  assert.equal(repPills[0].count, 10);
+
+  // Once the previous bezel starts fading, a new press starts a fresh bezel
+  const faded = Model.tickPills(repPills, repT + 1000).pills;
+  assert.equal(faded.length, 1);
+  assert.equal(faded[0].fading, true);
+  const afterFade = Model.pushEvent(faded, { type: "key", key: "Return", mods: ["super"], special: true }, repCfg, repT + 1000, repNextId);
+  assert.equal(afterFade.pills.length, 2);
+  assert.equal(afterFade.pills[1].count, 1);
 }
 
 // 7. Sensitive window detection, browser privacy guard & markup sanitization
@@ -416,6 +440,58 @@ assert kcr.prune_dead_fds(dead_devices, dead_probed, dead_mods) is True
 assert len(dead_devices) == 0 and len(dead_probed) == 0 and len(dead_mods["super"]) == 0
 `;
   execFileSync("python3", ["-B", "-c", ptyCheckScript], { encoding: "utf8" });
+
+  // Regression: terminal_auth pause -> host "pause\n" MUST NOT deadlock after sudo exits
+  const readerPyPath = path.join(pluginDir, "keycastr-reader.py");
+  const deadlockRes = execFileSync("python3", [
+    "-B",
+    "-c",
+    `import json, os, select, subprocess, sys, time
+wrapper = r'''
+import importlib.util, sys, time
+path = sys.argv[1]
+spec = importlib.util.spec_from_file_location("kr", path)
+kr = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(kr)
+t0 = time.monotonic()
+kr.detect_terminal_auth = lambda _s, _u: (time.monotonic() - t0) < 0.25
+sys.argv = [path, "--hyprland-bus"]
+kr.main()
+'''
+p = subprocess.Popen(["python3", "-B", "-c", wrapper, ${JSON.stringify(readerPyPath)}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+try:
+    fd = p.stdout.fileno()
+    t0 = time.monotonic()
+    time.sleep(0.05)
+    p.stdin.write("key 36 1\\nkey 36 0\\n"); p.stdin.flush()
+    saw_pause = saw_resume = sent_host_pause = False
+    buf = ""
+    while time.monotonic() - t0 < 1.2:
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if not r: continue
+        buf += os.read(fd, 4096).decode(errors="replace")
+        while "\\n" in buf:
+            line, buf = buf.split("\\n", 1)
+            if not line.strip(): continue
+            obj = json.loads(line)
+            if obj.get("type") == "pause":
+                if obj.get("paused") is True:
+                    saw_pause = True
+                    if not sent_host_pause:
+                        sent_host_pause = True
+                        p.stdin.write("pause\\n"); p.stdin.flush()
+                elif obj.get("paused") is False:
+                    saw_resume = True
+        if saw_pause and saw_resume: break
+    p.stdin.write("stop\\n"); p.stdin.flush()
+    p.wait(timeout=1.5)
+    assert saw_pause and saw_resume, (saw_pause, saw_resume)
+    print("SUDO_NO_DEADLOCK_OK")
+finally:
+    if p.poll() is None: p.kill()
+`,
+  ], { encoding: "utf8" }).trim();
+  assert.equal(deadlockRes, "SUDO_NO_DEADLOCK_OK");
 }
 
 console.log("All OmaKeyCastr tests passed.");

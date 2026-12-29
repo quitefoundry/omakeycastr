@@ -621,7 +621,7 @@ function pushEvent(currentPills, event, rawConfig, nowMs, nextIdSeed) {
 
   if (config.visualizer !== "minimal" && last && !last.fading && !last.isTypingBuffer
       && String(last.screen || "") === targetScreen
-      && last.signature === sig && (ts - last.updatedAt) <= 900) {
+      && last.signature === sig && (ts - last.updatedAt) <= Math.max(900, config.lingerMs)) {
     var updated = clonePill(last)
     updated.count = last.count + 1
     updated.updatedAt = ts
