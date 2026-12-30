@@ -138,7 +138,7 @@ BarWidget {
     String(Qt.resolvedUrl("keycastr-reader.py")).replace(/^file:\/\//, ""))
   readonly property string helperSourcePath: decodeURIComponent(
     String(Qt.resolvedUrl("keycastr-evdev-helper.py")).replace(/^file:\/\//, ""))
-  readonly property string helperInstallCommand: "sudo install -D -o root -g root -m 0755 \"" + helperSourcePath + "\" /usr/lib/omakeycastr/keycastr-evdev-helper.py"
+  readonly property string helperInstallCommand: "sudo install -D -o root -g root -m 0755 \"" + helperSourcePath + "\" /usr/lib/omakeycastr/keycastr-evdev-helper.py && omarchy-shell io.github.quitefoundry.omakeycastr setupAllKeys"
   readonly property string xdgRuntimeDir: String(Quickshell.env("XDG_RUNTIME_DIR") || "").replace(/\/+$/, "")
   readonly property string stateDirPath: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/omarchy"
   readonly property string stateFilePath: stateDirPath + "/omakeycastr.json"
