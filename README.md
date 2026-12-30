@@ -34,7 +34,7 @@ omarchy bar put io.github.quitefoundry.omakeycastr --section right
 - **Right-click `⌘`** anytime to pause or resume capture.
 - **Middle-click `⌘`** (or click **Test Bezel**) to preview a bezel.
 
-### 3. Optional: enable `All Keys` typing & mouse clicks
+### 3. Enable `All Keys` typing & mouse clicks (Optional)
 Shortcuts already work out of the box. Only run this if you also want full typing or mouse/touch ripples (review the helper file first if you like):
 
 ```bash
@@ -45,6 +45,8 @@ sudo install -D -o root -g root -m 0755 \
 ```
 
 This opens the popup and highlights **All Keys** — click it and enter your password once to finish setup.
+
+*After a restart, logout, or screen lock:* shortcuts keep working automatically, while `All Keys` / mouse capture drops back to shortcuts-only until you click **Recheck**, click **All Keys** / a mouse mode, or toggle capture **OFF → ON** to re-approve it for the new session. (No need to re-run the `sudo install` command.)
 
 *Other options:* if the popup didn't open (or you cancelled), click **Recheck**, click **All Keys** / a mouse mode, or toggle capture **OFF → ON** anytime. If updating from an older version, run `omarchy-restart-shell` once first.
 
