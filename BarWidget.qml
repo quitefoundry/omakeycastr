@@ -1066,11 +1066,14 @@ BarWidget {
       root.userInitiatedCasting = false
       root.pendingActivateHelperOnCheck = false
       root.highlightAllKeys = false
+      root.helperAuthCancelled = false
       root.busRecoverAttempts = 0
       busRecoverTimer.stop()
       root.sessionAllowPkexec = false
       root.helperOptInActive = false
     } else {
+      root.busRecoverAttempts = 0
+      busRecoverTimer.stop()
       root.readerRestartAttempts = 0
       root.readerRetryCooldown = false
       root.readerCommandRestarting = false
@@ -1529,9 +1532,13 @@ BarWidget {
           ? strings.t("bar.tooltip.locked")
           : ((!root.focusSafeForShortcuts || root.sensitiveFocused) && root.casting
             ? strings.t("bar.tooltip.paused")
-            : (root.browserPrivacyActive && root.casting
-              ? strings.t("bar.tooltip.browser")
-              : (root.casting ? strings.t("bar.tooltip.on") : strings.t("bar.tooltip.off"))))))
+            : (root.mouseNeedsOptionalHelper && root.casting
+              ? strings.t("bar.tooltip.needsauth")
+              : (root.emptyWorkspaceConfirmed && root.casting
+                ? strings.t("bar.tooltip.emptyws")
+                : (root.browserPrivacyActive && root.casting
+                  ? strings.t("bar.tooltip.browser")
+                  : (root.casting ? strings.t("bar.tooltip.on") : strings.t("bar.tooltip.off"))))))))
 
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) {
@@ -1680,9 +1687,13 @@ BarWidget {
                   ? strings.t("popup.subtitle.focusunknown")
                   : (root.sensitiveFocused && root.casting
                     ? strings.t("popup.subtitle.paused")
-                    : (root.browserPrivacyActive && root.casting
-                      ? strings.t("popup.subtitle.browser")
-                      : (root.casting ? strings.t("popup.subtitle.on") : strings.t("popup.subtitle.off")))))
+                    : (root.mouseNeedsOptionalHelper && root.casting
+                      ? strings.t("popup.subtitle.needsauth")
+                      : (root.emptyWorkspaceConfirmed && root.casting
+                        ? strings.t("popup.subtitle.emptyws")
+                        : (root.browserPrivacyActive && root.casting
+                          ? strings.t("popup.subtitle.browser")
+                          : (root.casting ? strings.t("popup.subtitle.on") : strings.t("popup.subtitle.off")))))))
               color: (root.sensitiveFocused || !root.focusSafeForShortcuts) && root.casting ? root.panelUrgentColor : root.panelMutedColor
               font.family: root.panelFontFamily
               font.pixelSize: Commons.Style.font.caption

@@ -2386,6 +2386,8 @@ def main() -> int:
                     devices, _, _ = probe_devices(
                         evdev, devices, probed_paths=probed_paths, include_mouse=enable_mouse
                     )
+                elif hyprland_bus and not host_paused:
+                    emit_socket2_policy(force=True)
                 if not host_paused:
                     refresh_terminal_auth(force=True)
                 fd_map = {} if (hyprland_bus or use_helper or host_paused) else {info["fd"]: info for info in devices.values()}
