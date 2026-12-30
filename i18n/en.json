@@ -95,6 +95,7 @@
   "popup.perm.reason": "Diagnostic: %1",
   "popup.perm.recheck": "Recheck",
   "popup.perm.rechecking": "Checking…",
+  "popup.perm.authorizing": "Authorizing…",
   "popup.status.devices": {
     "one": "%1 input device active",
     "other": "%1 input devices active"

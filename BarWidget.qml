@@ -32,6 +32,7 @@ BarWidget {
   property bool userInitiatedCasting: false
   property bool userClickedRecheck: false
   property bool pendingActivateHelperOnCheck: false
+  property bool awaitingPkexecPrompt: false
   property bool highlightAllKeys: false
   property bool sessionAllowPkexec: false
   property int busRecoverAttempts: 0
@@ -507,7 +508,9 @@ BarWidget {
     try {
       const parsed = JSON.parse(text)
       applyStateObject(parsed)
-    } catch (e) {}
+    } catch (e) {
+      console.warn("omakeycastr state parse error:", e)
+    }
   }
 
   function resetDefaults() {
@@ -637,6 +640,7 @@ BarWidget {
     root.readerRetryCooldown = false
     readerRestartTimer.stop()
     root.userInitiatedCasting = true
+    root.awaitingPkexecPrompt = true
     root.sessionAllowPkexec = true
     root.helperOptInActive = true
     if (!root.casting) root.setCasting(true)
@@ -682,6 +686,7 @@ BarWidget {
       root.userInitiatedCasting = true
       if (root.wantsPrivateEvdev && !root.directEvdevAvailable) {
         if (root.helperInstalled) {
+          root.awaitingPkexecPrompt = true
           root.sessionAllowPkexec = true
           root.helperOptInActive = true
         } else {
@@ -694,6 +699,7 @@ BarWidget {
     } else {
       root.userInitiatedCasting = false
       root.pendingActivateHelperOnCheck = false
+      root.awaitingPkexecPrompt = false
       root.highlightAllKeys = false
       root.busRecoverAttempts = 0
       busRecoverTimer.stop()
@@ -874,13 +880,17 @@ BarWidget {
           root.readerRestartAttempts = 0
           root.readerMode = Model.sanitizeText(obj.mode || "", 24)
           root.deviceCount = Number(obj.devices || 0)
-          if (obj.mode !== "hyprland-bus") root.helperAuthCancelled = false
+          if (obj.mode !== "hyprland-bus") {
+            root.helperAuthCancelled = false
+            root.awaitingPkexecPrompt = false
+          }
         }
         root.activeLayout = Model.sanitizeText(obj.layout || "us", 24)
       } else if (obj.reason === "helper_not_installed") {
         root.helperMissing = !root.luaBusSupported
         root.authRequired = false
         root.helperAuthCancelled = false
+        root.awaitingPkexecPrompt = false
         root.sessionAllowPkexec = false
         root.helperOptInActive = false
         if (!root.luaBusSupported) {
@@ -899,6 +909,7 @@ BarWidget {
           }
         } else {
           // Never crash-loop readerProc if pkexec wasn't explicitly authorized for this spawn.
+          root.awaitingPkexecPrompt = false
           root.sessionAllowPkexec = false
           root.helperOptInActive = false
         }
@@ -907,10 +918,19 @@ BarWidget {
         root.authRequired = true
         root.authCancelled = !root.luaBusSupported
         root.helperAuthCancelled = root.luaBusSupported
+        root.awaitingPkexecPrompt = false
         root.sessionAllowPkexec = false
         root.helperOptInActive = false
         root.userInitiatedCasting = false
         root.statusError = Model.sanitizeText(obj.detail || "Authorization cancelled.", 160)
+        if (!root.luaBusSupported && root.casting) root.casting = false
+      } else if (obj.reason === "helper_exited") {
+        if (!isCheck && root.readerCommandRestarting) return
+        root.awaitingPkexecPrompt = false
+        root.sessionAllowPkexec = false
+        root.helperOptInActive = false
+        root.userInitiatedCasting = false
+        root.statusError = Model.sanitizeText(obj.detail || "Capture helper exited unexpectedly.", 160)
         if (!root.luaBusSupported && root.casting) root.casting = false
       } else {
         root.statusError = Model.sanitizeText(obj.detail || obj.reason || "Input reader error", 160)
@@ -1065,6 +1085,7 @@ BarWidget {
       clearPills()
       root.userInitiatedCasting = false
       root.pendingActivateHelperOnCheck = false
+      root.awaitingPkexecPrompt = false
       root.highlightAllKeys = false
       root.helperAuthCancelled = false
       root.busRecoverAttempts = 0
@@ -1086,6 +1107,7 @@ BarWidget {
     }
     if (!root.wantsPrivateEvdev) {
       root.pendingActivateHelperOnCheck = false
+      root.awaitingPkexecPrompt = false
       root.helperAuthCancelled = false
       if (root.helperOptInActive || root.sessionAllowPkexec) {
         root.sessionAllowPkexec = false
@@ -1311,6 +1333,7 @@ BarWidget {
         })
         return
       }
+      root.awaitingPkexecPrompt = false
       if (root.wantReader && root.readerRestartAttempts < 3) {
         root.readerRestartAttempts++
         root.readerRetryCooldown = true
@@ -1422,6 +1445,20 @@ BarWidget {
         if (root.wantReader && !root.effectivePaused) {
           root.sendReaderControl("reload_keymap")
         }
+      }
+    }
+  }
+
+  Timer {
+    id: checkWatchdogTimer
+    interval: 2500
+    repeat: false
+    running: checkProc.running
+    onTriggered: {
+      if (checkProc.running) {
+        checkProc.running = false
+        root.userClickedRecheck = false
+        root.pendingActivateHelperOnCheck = false
       }
     }
   }
@@ -1785,7 +1822,11 @@ BarWidget {
               spacing: Commons.Style.space(8)
               Button {
                 id: recheckBtn
-                text: checkProc.running ? strings.t("popup.perm.rechecking") : strings.t("popup.perm.recheck")
+                text: checkProc.running
+                  ? strings.t("popup.perm.rechecking")
+                  : (root.awaitingPkexecPrompt
+                    ? strings.t("popup.perm.authorizing")
+                    : strings.t("popup.perm.recheck"))
                 bordered: true
                 foreground: root.panelTextColor
                 accent: root.panelAccentColor

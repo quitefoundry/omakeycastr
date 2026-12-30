@@ -331,26 +331,28 @@ class XkbRuleNames(ctypes.Structure):
     ]
 
 
-def load_libs():
-    evdev = ctypes.CDLL("libevdev.so.2")
-    xkb = ctypes.CDLL("libxkbcommon.so.0")
+def load_libs(need_evdev: bool = True):
+    evdev = None
+    if need_evdev:
+        evdev = ctypes.CDLL("libevdev.so.2")
+        evdev.libevdev_new_from_fd.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+        evdev.libevdev_new_from_fd.restype = ctypes.c_int
+        evdev.libevdev_free.argtypes = [ctypes.c_void_p]
+        evdev.libevdev_free.restype = None
+        evdev.libevdev_has_event_type.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        evdev.libevdev_has_event_type.restype = ctypes.c_int
+        evdev.libevdev_has_event_code.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint]
+        evdev.libevdev_has_event_code.restype = ctypes.c_int
+        evdev.libevdev_get_abs_minimum.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        evdev.libevdev_get_abs_minimum.restype = ctypes.c_int
+        evdev.libevdev_get_abs_maximum.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        evdev.libevdev_get_abs_maximum.restype = ctypes.c_int
+        evdev.libevdev_get_name.argtypes = [ctypes.c_void_p]
+        evdev.libevdev_get_name.restype = ctypes.c_char_p
+        evdev.libevdev_event_code_get_name.argtypes = [ctypes.c_uint, ctypes.c_uint]
+        evdev.libevdev_event_code_get_name.restype = ctypes.c_char_p
 
-    evdev.libevdev_new_from_fd.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
-    evdev.libevdev_new_from_fd.restype = ctypes.c_int
-    evdev.libevdev_free.argtypes = [ctypes.c_void_p]
-    evdev.libevdev_free.restype = None
-    evdev.libevdev_has_event_type.argtypes = [ctypes.c_void_p, ctypes.c_uint]
-    evdev.libevdev_has_event_type.restype = ctypes.c_int
-    evdev.libevdev_has_event_code.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint]
-    evdev.libevdev_has_event_code.restype = ctypes.c_int
-    evdev.libevdev_get_abs_minimum.argtypes = [ctypes.c_void_p, ctypes.c_uint]
-    evdev.libevdev_get_abs_minimum.restype = ctypes.c_int
-    evdev.libevdev_get_abs_maximum.argtypes = [ctypes.c_void_p, ctypes.c_uint]
-    evdev.libevdev_get_abs_maximum.restype = ctypes.c_int
-    evdev.libevdev_get_name.argtypes = [ctypes.c_void_p]
-    evdev.libevdev_get_name.restype = ctypes.c_char_p
-    evdev.libevdev_event_code_get_name.argtypes = [ctypes.c_uint, ctypes.c_uint]
-    evdev.libevdev_event_code_get_name.restype = ctypes.c_char_p
+    xkb = ctypes.CDLL("libxkbcommon.so.0")
 
     xkb.xkb_context_new.argtypes = [ctypes.c_int]
     xkb.xkb_context_new.restype = ctypes.c_void_p
@@ -440,24 +442,21 @@ def hyprland_socket_path() -> str:
     return path if os.path.exists(path) else ""
 
 
-def _hypr_query_json(sock_path: str, cmd: bytes) -> dict | None:
+def _hypr_query_json(sock_path: str, cmd: bytes, timeout: float = 0.06) -> dict | None:
     if not sock_path:
         return None
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(0.06)
+            s.settimeout(timeout)
             s.connect(sock_path)
             s.sendall(cmd)
-            chunks = []
-            while True:
-                chunk = s.recv(1024)
+            buf = bytearray()
+            while len(buf) < (1 << 20):
+                chunk = s.recv(65536)
                 if not chunk:
                     break
-                chunks.append(chunk)
-                if len(chunk) < 1024:
-                    break
-        data = b"".join(chunks).decode("utf-8", errors="ignore")
-        parsed = json.loads(data)
+                buf.extend(chunk)
+        parsed = json.loads(buf.decode("utf-8", errors="ignore"))
         return parsed if isinstance(parsed, dict) else None
     except Exception:
         return None
@@ -674,25 +673,15 @@ def detect_terminal_auth(sock_path: str, uid: int) -> bool:
 
 
 def query_hyprland_option_strict(option: str) -> tuple[bool, str]:
-    try:
-        proc = subprocess.run(
-            ["hyprctl", "getoption", option, "-j"],
-            capture_output=True,
-            text=True,
-            timeout=1.5,
-            check=False,
-        )
-        if proc.returncode != 0 or not proc.stdout:
-            return (False, "")
-        data = json.loads(proc.stdout)
-        if not isinstance(data, dict) or "str" not in data:
-            return (False, "")
-        value = str(data.get("str") or "").strip()
-        if value == "[[EMPTY]]":
-            value = ""
-        return (True, value)
-    except Exception:
+    if not option or not re.fullmatch(r"[A-Za-z0-9_:.-]+", option):
         return (False, "")
+    data = _hypr_query_json(hyprland_socket_path(), f"j/getoption {option}".encode("utf-8"), timeout=0.35)
+    if not data or "str" not in data:
+        return (False, "")
+    value = str(data.get("str") or "").strip()
+    if value == "[[EMPTY]]":
+        value = ""
+    return (True, value)
 
 
 def query_hyprland_option(option: str) -> str:
@@ -747,21 +736,11 @@ BENIGN_MOD_ALIASES = {"NoSymbol", "Meta_L", "Hyper_L", "Hyper_R"}
 
 
 def query_hyprland_keyboards() -> list[dict] | None:
-    try:
-        proc = subprocess.run(
-            ["hyprctl", "devices", "-j"],
-            capture_output=True,
-            text=True,
-            timeout=1.5,
-            check=False,
-        )
-        if proc.returncode != 0 or not proc.stdout:
-            return None
-        data = json.loads(proc.stdout)
-        kbds = data.get("keyboards")
-        return kbds if isinstance(kbds, list) else None
-    except Exception:
+    data = _hypr_query_json(hyprland_socket_path(), b"j/devices", timeout=0.35)
+    if not data:
         return None
+    kbds = data.get("keyboards")
+    return kbds if isinstance(kbds, list) else None
 
 
 def _is_printable_utf8(text: str) -> bool:
@@ -930,6 +909,9 @@ def _policy_digest(device_snapshots: list[tuple], body: dict) -> str:
     return hashlib.sha256(canonical).hexdigest()
 
 
+_KEYMAP_SAFETY_CACHE: dict[tuple[str, str, str, str, str], dict] = {}
+
+
 def compute_socket2_safety_policy(xkb) -> tuple[dict, str]:
     """Compute intersection of safe shortcut keycodes across ALL attached Hyprland keyboards."""
     kb_file_ok, kb_file = query_hyprland_option_strict("input:kb_file")
@@ -979,10 +961,6 @@ def compute_socket2_safety_policy(xkb) -> tuple[dict, str]:
         active_checks.append((spec, active_idx, active_keymap))
         device_snapshots_set.add((rules, model, layout, variant, options, active_idx, active_keymap))
 
-    ctx = xkb.xkb_context_new(0)
-    if not ctx:
-        return ({"type": "socket2_policy", "safe": False, "reason": "xkb_context_failed"}, "")
-
     ctrl_all: set[int] | None = None
     lalt_all: set[int] | None = None
     super_all: set[int] | None = None
@@ -991,26 +969,35 @@ def compute_socket2_safety_policy(xkb) -> tuple[dict, str]:
     blocked_union: set[int] = set()
     block_ctrl_alt = False
     layout_names_by_spec: dict[tuple[str, str, str, str, str], list[str]] = {}
-
+    ctx = None
     try:
         for spec in sorted(specs):
-            rules, model, layout, variant, options = spec
-            names = XkbRuleNames(
-                rules.encode("utf-8") if rules else None,
-                model.encode("utf-8") if model else None,
-                layout.encode("utf-8"),
-                variant.encode("utf-8") if variant else None,
-                options.encode("utf-8") if options else None,
-            )
-            keymap = xkb.xkb_keymap_new_from_names(ctx, ctypes.byref(names), 0)
-            if not keymap:
-                return ({"type": "socket2_policy", "safe": False, "reason": "keymap_compile_failed"}, "")
-            try:
-                res = analyze_keymap_safety(xkb, keymap)
-            finally:
-                xkb.xkb_keymap_unref(keymap)
+            res = _KEYMAP_SAFETY_CACHE.get(spec)
             if res is None:
-                return ({"type": "socket2_policy", "safe": False, "reason": "keymap_analysis_failed"}, "")
+                if ctx is None:
+                    ctx = xkb.xkb_context_new(0)
+                    if not ctx:
+                        return ({"type": "socket2_policy", "safe": False, "reason": "xkb_context_failed"}, "")
+                rules, model, layout, variant, options = spec
+                names = XkbRuleNames(
+                    rules.encode("utf-8") if rules else None,
+                    model.encode("utf-8") if model else None,
+                    layout.encode("utf-8"),
+                    variant.encode("utf-8") if variant else None,
+                    options.encode("utf-8") if options else None,
+                )
+                keymap = xkb.xkb_keymap_new_from_names(ctx, ctypes.byref(names), 0)
+                if not keymap:
+                    return ({"type": "socket2_policy", "safe": False, "reason": "keymap_compile_failed"}, "")
+                try:
+                    res = analyze_keymap_safety(xkb, keymap)
+                finally:
+                    xkb.xkb_keymap_unref(keymap)
+                if res is None:
+                    return ({"type": "socket2_policy", "safe": False, "reason": "keymap_analysis_failed"}, "")
+                if len(_KEYMAP_SAFETY_CACHE) >= 16:
+                    _KEYMAP_SAFETY_CACHE.clear()
+                _KEYMAP_SAFETY_CACHE[spec] = res
             layout_names_by_spec[spec] = res["layout_names"]
             if ctrl_all is None:
                 ctrl_all = set(res["ctrl"])
@@ -1027,7 +1014,8 @@ def compute_socket2_safety_policy(xkb) -> tuple[dict, str]:
             blocked_union |= res["blocked_hold"]
             block_ctrl_alt = block_ctrl_alt or res["block_ctrl_alt"]
     finally:
-        xkb.xkb_context_unref(ctx)
+        if ctx:
+            xkb.xkb_context_unref(ctx)
 
     for spec, active_idx, active_keymap in active_checks:
         lnames = layout_names_by_spec.get(spec) or []
@@ -1243,6 +1231,8 @@ def classify_key(evdev, xkb, state, base_state, evdev_code: int, active_mods: li
     raw_sym_name = _NAME_BUF.value.decode("utf-8", errors="replace")
 
     if not raw_sym_name or raw_sym_name in ("NoSymbol", "(null)"):
+        if evdev is None:
+            return None
         raw_code_name = evdev.libevdev_event_code_get_name(EV_KEY, evdev_code)
         code_name = raw_code_name.decode("utf-8", errors="replace") if raw_code_name else ""
         if code_name in EVDEV_FALLBACK_KEYS:
@@ -1437,7 +1427,7 @@ def main() -> int:
     host_paused = "--start-paused" in args
 
     try:
-        evdev, xkb = load_libs()
+        evdev, xkb = load_libs(need_evdev=(not hyprland_bus))
     except OSError as exc:
         emit({"type": "status", "ok": False, "reason": "missing_library", "detail": str(exc)})
         return 1
@@ -1497,9 +1487,8 @@ def main() -> int:
             })
             return 0 if check_only else 1
 
-    ctx, keymap, xkb_state, base_xkb_state, layout = build_xkb_state(xkb)
-
     if check_only:
+        layout = query_hyprland_option("input:kb_layout") or "us"
         emit({
             "type": "status",
             "ok": True,
@@ -1510,15 +1499,9 @@ def main() -> int:
             "helperInstalled": helper_ok,
         })
         close_direct_devices(devices, probed_paths)
-        if base_xkb_state:
-            xkb.xkb_state_unref(base_xkb_state)
-        if xkb_state:
-            xkb.xkb_state_unref(xkb_state)
-        if keymap:
-            xkb.xkb_keymap_unref(keymap)
-        if ctx:
-            xkb.xkb_context_unref(ctx)
         return 0
+
+    ctx, keymap, xkb_state, base_xkb_state, layout = build_xkb_state(xkb)
 
     policy_sig = ""
     fifo_dir = ""
@@ -1835,6 +1818,7 @@ def main() -> int:
 
     def reload_keymap() -> None:
         nonlocal ctx, keymap, xkb_state, base_xkb_state, layout
+        _KEYMAP_SAFETY_CACHE.clear()
         new_ctx, new_km, new_st, new_bst, new_layout = build_xkb_state(xkb)
         if new_ctx and new_km and new_st and new_bst:
             if base_xkb_state:
@@ -2366,7 +2350,15 @@ def main() -> int:
                                 "detail": "Authorization was cancelled or denied. Casting stopped.",
                                 "code": rc,
                             })
-                            exit_code = 1
+                        else:
+                            emit({
+                                "type": "status",
+                                "ok": False,
+                                "reason": "helper_exited",
+                                "detail": "Capture helper exited unexpectedly. Returning to shortcuts-only mode.",
+                                "code": rc,
+                            })
+                        exit_code = 1
                         running = False
                         break
                     helper_buf.extend(raw_h)
@@ -2380,6 +2372,7 @@ def main() -> int:
                 and (cur_boot_offset - last_boot_offset) > 1.5
             ):
                 last_boot_offset = cur_boot_offset
+                _KEYMAP_SAFETY_CACHE.clear()
                 clear_input_state()
                 if not hyprland_bus and not use_helper and not host_paused:
                     probed_paths.clear()
