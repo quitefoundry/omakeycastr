@@ -60,6 +60,7 @@ BarWidget {
   property int deviceCount: 0
   property string activeLayout: "us"
   property bool copiedIpc: false
+  property bool copiedHelper: false
   property int testCycleIndex: 0
   property string activeTab: "display"
 
@@ -785,6 +786,11 @@ BarWidget {
     copyIpcProc.running = true
   }
 
+  function copyHelperCommand() {
+    if (copyHelperProc.running) return
+    copyHelperProc.running = true
+  }
+
   function monitorNameForPoint(px, py) {
     if (!isFinite(px) || !isFinite(py)) return root.focusedScreenName
     const screens = Quickshell.screens
@@ -1249,6 +1255,14 @@ BarWidget {
   }
 
   Timer {
+    id: copyHelperResetTimer
+    interval: 1600
+    repeat: false
+    running: false
+    onTriggered: root.copiedHelper = false
+  }
+
+  Timer {
     id: primarySettleTimer
     interval: 120
     repeat: false
@@ -1486,6 +1500,18 @@ BarWidget {
       if (exitCode === 0) {
         root.copiedIpc = true
         copyIpcResetTimer.restart()
+      }
+    }
+  }
+
+  Process {
+    id: copyHelperProc
+    running: false
+    command: ["wl-copy", root.helperInstallCommand]
+    onExited: function(exitCode) {
+      if (exitCode === 0) {
+        root.copiedHelper = true
+        copyHelperResetTimer.restart()
       }
     }
   }
@@ -1849,6 +1875,18 @@ BarWidget {
                     NumberAnimation { from: 0.35; to: 1.0; duration: 550; easing.type: Easing.InOutSine }
                   }
                 }
+              }
+
+              Button {
+                id: copyHelperBtn
+                visible: root.helperMissing || (root.mouseNeedsOptionalHelper && !root.helperInstalled)
+                text: root.copiedHelper ? strings.t("popup.perm.copied") : strings.t("popup.perm.copy")
+                bordered: true
+                foreground: root.panelTextColor
+                accent: root.panelAccentColor
+                fontFamily: root.panelFontFamily
+                fontSize: Commons.Style.font.caption
+                onClicked: root.copyHelperCommand()
               }
             }
           }
