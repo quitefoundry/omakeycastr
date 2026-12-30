@@ -127,8 +127,8 @@ BarWidget {
     && focusedWorkspaceObj.toplevels !== undefined
     && focusedWorkspaceObj.toplevels.values !== undefined
     && focusedWorkspaceObj.toplevels.values.length === 0
-  property bool focusUnknownPaused: false
   readonly property bool focusSafeForShortcuts: root.focusKnown || root.emptyWorkspaceConfirmed
+  readonly property bool focusUnknownPaused: !root.focusSafeForShortcuts
   readonly property bool sensitiveFocused: root.autoPauseSensitive && (Model.isSensitiveWindow(activeAppId, activeTitle) || root.terminalAuthPaused)
   readonly property bool browserFocused: Model.isBrowserWindow(activeAppId)
   readonly property bool browserPrivacyActive: root.browserCommandOnly && root.browserFocused
@@ -809,6 +809,7 @@ BarWidget {
 
   function ingestEvent(ev, isTestPreview) {
     if (!root.isPrimaryHost || !ev) return
+    if (isTestPreview !== true && (!root.casting || root.effectivePaused || !root.focusSafeForShortcuts)) return
     const now = Date.now()
     const baseCfg = currentConfig()
     let cfg = isTestPreview === true ? baseCfg : Model.applyBrowserPrivacy(baseCfg, root.browserFocused)
@@ -1022,7 +1023,7 @@ BarWidget {
       }
       return
     }
-    if (!root.casting || root.effectivePaused) return
+    if (!root.casting || root.effectivePaused || !root.focusSafeForShortcuts) return
     if (obj.type === "mods") {
       if (root.visualizer === "svelte" || root.visualizer === "minimal") {
         root.activeMods = Model.normalizeMods(obj.mods)
@@ -1061,20 +1062,6 @@ BarWidget {
         sendReaderControl("resume")
         if (root.useHyprlandBus) sendReaderControl("reload_keymap")
       }
-    }
-  }
-
-  onFocusSafeForShortcutsChanged: {
-    if (focusSafeForShortcuts) {
-      focusPauseTimer.stop()
-      root.focusUnknownPaused = false
-    } else if (root.sessionLocked || root.sensitiveFocused || !root.casting) {
-      focusPauseTimer.stop()
-      root.focusUnknownPaused = true
-    } else {
-      // Absorb single-packet IPC ordering gaps (openwindow/closewindow vs
-      // activewindow) without tearing down the FIFO or dropping the first shortcut.
-      focusPauseTimer.restart()
     }
   }
 
@@ -1141,7 +1128,6 @@ BarWidget {
       pruneTimer.stop()
       rippleTimer.stop()
       focusClearTimer.stop()
-      focusPauseTimer.stop()
     } else {
       primarySettleTimer.restart()
     }
@@ -1156,7 +1142,6 @@ BarWidget {
     busRecoverTimer.stop()
     luaLeaseTimer.stop()
     focusClearTimer.stop()
-    focusPauseTimer.stop()
     revokeLuaSub()
     root.primarySettled = false
   }
@@ -1212,18 +1197,6 @@ BarWidget {
     onTriggered: root.schedulePrune()
   }
 
-  // Brief settle timer so async openwindow/closewindow vs activewindow packet
-  // ordering never flaps effectivePaused and tears down the listener mid-launch.
-  Timer {
-    id: focusPauseTimer
-    interval: 80
-    repeat: false
-    running: false
-    onTriggered: {
-      if (!root.focusSafeForShortcuts) root.focusUnknownPaused = true
-    }
-  }
-
   // Clears already-visible bezels if focus remains unknown past a brief
   // window-launch/focus-handoff gap. Capture itself still pauses at 0ms.
   Timer {
@@ -1269,7 +1242,6 @@ BarWidget {
     running: false
     onTriggered: {
       root.primarySettled = root.isPrimaryHost
-      root.focusUnknownPaused = !root.focusSafeForShortcuts
       if (root.primarySettled && !checkProc.running) {
         checkProc.running = true
       }
