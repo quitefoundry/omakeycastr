@@ -34,8 +34,8 @@ omarchy bar put io.github.quitefoundry.omakeycastr --section right
 - **Right-click `⌘`** anytime to pause or resume capture.
 - **Middle-click `⌘`** (or click **Test Bezel**) to preview a bezel.
 
-### 3. Optional: enable `All Keys` typing & mouse/touch ripples
-Default keyboard shortcuts already work with zero extra setup. On systems without direct `/dev/input/event*` read access, install the standalone stdlib-only helper (`keycastr-evdev-helper.py`) as root-owned and non-writable (review it first), then pop open the **Display** tab with **All Keys** highlighted:
+### 3. Optional: enable `All Keys` typing & mouse clicks
+Shortcuts already work out of the box. Only run this if you also want full typing or mouse/touch ripples (review the helper file first if you like):
 
 ```bash
 sudo install -D -o root -g root -m 0755 \
@@ -44,7 +44,9 @@ sudo install -D -o root -g root -m 0755 \
   && omarchy-shell io.github.quitefoundry.omakeycastr setupAllKeys
 ```
 
-Click the highlighted **All Keys** button (or **Recheck** if already selected) to approve the one-time centered `pkexec` prompt. If you cancel, shortcuts-only mode keeps running and you can click **Recheck**, click **All Keys** / a mouse mode, or toggle capture **OFF → ON** anytime to try again.
+This opens the popup and highlights **All Keys** — click it and enter your password once to finish setup.
+
+*Other options:* if the popup didn't open (or you cancelled), click **Recheck**, click **All Keys** / a mouse mode, or toggle capture **OFF → ON** anytime. If updating from an older version, run `omarchy-restart-shell` once first.
 
 ### 4. Optional: bind a global toggle shortcut
 Click **Copy IPC** inside the **General** tab, or add this line to `~/.config/hypr/bindings.conf` (or `bindings.lua`):
@@ -53,7 +55,7 @@ Click **Copy IPC** inside the **General** tab, or add this line to `~/.config/hy
 bindd = SUPER ALT, K, Toggle OmaKeyCastr, exec, omarchy-shell io.github.quitefoundry.omakeycastr toggle
 ```
 
-Supported IPC actions: `toggle`, `start`, `stop`, `open`, `openTab general`, `close`, `clear`, `test`.
+Supported IPC actions: `toggle`, `start`, `stop`, `open`, `openTab general`, `setupAllKeys`, `close`, `clear`, `test`.
 
 ### 5. Update
 Pull the latest commit from GitHub with a diff preview and confirmation prompt:
