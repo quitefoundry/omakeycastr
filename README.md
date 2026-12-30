@@ -44,11 +44,11 @@ sudo install -D -o root -g root -m 0755 \
   && omarchy-shell io.github.quitefoundry.omakeycastr setupAllKeys
 ```
 
-This opens the popup and highlights **All Keys** — click it and enter your password once to finish setup.
+This opens the popup and highlights **All Keys** (or **Recheck** if already on) — click it and enter your password once to finish setup.
 
 *After a restart, logout, or screen lock:* shortcuts keep working automatically, while `All Keys` / mouse capture drops back to shortcuts-only until you click **Recheck**, click **All Keys** / a mouse mode, or toggle capture **OFF → ON** to re-approve it for the new session. (No need to re-run the `sudo install` command.)
 
-*Other options:* if the popup didn't open (or you cancelled), click **Recheck**, click **All Keys** / a mouse mode, or toggle capture **OFF → ON** anytime. If updating from an older version, run `omarchy-restart-shell` once first.
+*Other options:* you can also copy this exact command using **Copy Command** in the popup. If the popup didn't open (or you cancelled), click **Recheck**, click **All Keys** / a mouse mode, or toggle capture **OFF → ON** anytime.
 
 ### 4. Optional: bind a global toggle shortcut
 Click **Copy IPC** inside the **General** tab, or add this line to `~/.config/hypr/bindings.conf` (or `bindings.lua`):
@@ -71,6 +71,8 @@ Skip the diff/confirmation prompt and update immediately:
 ```bash
 omarchy plugin update io.github.quitefoundry.omakeycastr --yes
 ```
+
+After updating, run `omarchy-restart-shell` once so the shell loads the new QML files instead of a cached copy.
 
 ### 6. Remove
 Uninstall the plugin and remove it from `omarchy-shell`:
@@ -116,7 +118,7 @@ Every visualizer supports both **Key Styles** in the **Display** tab:
 - `python3` (standard library only)
 - `libxkbcommon` and `hyprctl` (standard on Omarchy)
 - `polkit` (`pkexec`) and `libevdev` — optional, only for mouse/touch/`All Keys` without direct `/dev/input/event*` access
-- `wl-copy` (`wl-clipboard`) — optional, for the popup **Copy IPC** button
+- `wl-copy` (`wl-clipboard`) — optional, for the popup **Copy Command** and **Copy IPC** buttons
 
 ---
 
