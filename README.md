@@ -6,12 +6,12 @@ On-screen keybinding, keystroke, and pointer overlay for **screen recordings, st
 [![GitHub stars](https://img.shields.io/github/stars/quitefoundry/omakeycastr?style=flat&logo=github&label=stars)](https://github.com/quitefoundry/omakeycastr/stargazers)
 [![GitHub forks](https://img.shields.io/github/forks/quitefoundry/omakeycastr?style=flat&logo=github&label=forks)](https://github.com/quitefoundry/omakeycastr/network/members)
 [![Views](https://hits.sh/github.com/quitefoundry/omakeycastr.svg?label=views)](https://hits.sh/github.com/quitefoundry/omakeycastr/)
-[![Installs (clones)](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/quitefoundry/omakeycastr/badges/clones.json)](https://github.com/quitefoundry/omakeycastr)
+[![Repo clones](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/quitefoundry/omakeycastr/badges/clones.json)](https://github.com/quitefoundry/omakeycastr)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat)](LICENSE)
 
 > **Zero `sudo` for shortcuts.** `Command Only` works immediately via standard install (`omarchy plugin add ... --enable`) with no `input` group changes or Hyprland config edits.
 >
-> **About the badges:** `stars` and `forks` update live from GitHub. `installs (clones)` tracks cumulative `git clone` events (including `omarchy plugin add`) on a separate `badges` branch via [.github/workflows/clone-counter.yml](.github/workflows/clone-counter.yml) so `main` stays pinned to verified releases (requires a read-only `TRAFFIC_TOKEN` secret with `Administration: Read`). GitHub does not expose Copy-button clicks to README badges.
+> **About the badges:** `stars` and `forks` update live from GitHub. `repo clones` tracks cumulative `git clone` events (including `omarchy plugin add` / `update`, CI/Marketplace checks, and crawlers — not exact user installs or Copy-button clicks) on a separate `badges` branch via [.github/workflows/clone-counter.yml](.github/workflows/clone-counter.yml) so `main` stays pinned to verified releases.
 
 ![OmaKeyCastr preview](preview.png)
 

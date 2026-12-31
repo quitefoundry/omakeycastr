@@ -103,7 +103,7 @@ jobs:
             fs.writeFileSync(statePath, JSON.stringify(state, null, 2) + "\n");
             fs.writeFileSync(clonesBadgePath, JSON.stringify({
               schemaVersion: 1,
-              label: "installs (clones)",
+              label: "repo clones",
               message: formatCount(totalClones),
               color: "blue"
             }, null, 2) + "\n");
