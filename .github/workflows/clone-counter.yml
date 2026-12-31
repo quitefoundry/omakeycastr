@@ -16,11 +16,26 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: true
+          fetch-depth: 1
 
-      - name: Fetch clone traffic and update badge
+      - name: Prepare badges branch worktree
+        run: |
+          BADGES_DIR="${RUNNER_TEMP}/badges"
+          git fetch origin badges:badges 2>/dev/null || true
+          if git show-ref --verify --quiet refs/heads/badges; then
+            git worktree add "$BADGES_DIR" badges
+          else
+            git worktree add --detach "$BADGES_DIR"
+            git -C "$BADGES_DIR" checkout --orphan badges
+            git -C "$BADGES_DIR" rm -rf . >/dev/null 2>&1 || true
+            git -C "$BADGES_DIR" clean -fd >/dev/null 2>&1 || true
+          fi
+
+      - name: Fetch clone traffic and update badges
         env:
           TRAFFIC_TOKEN: ${{ secrets.TRAFFIC_TOKEN }}
           REPO: ${{ github.repository }}
+          BADGES_DIR: ${{ runner.temp }}/badges
         run: |
           if [ -z "$TRAFFIC_TOKEN" ]; then
             echo "TRAFFIC_TOKEN secret not set; skipping clone counter update."
@@ -30,9 +45,19 @@ jobs:
           const fs = require("node:fs");
           const path = require("node:path");
 
+          function formatCount(n) {
+            return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
+          }
+
+          function sumValues(obj) {
+            return Object.values(obj).reduce((sum, n) => sum + Number(n || 0), 0);
+          }
+
           async function main() {
             const repo = process.env.REPO;
             const token = process.env.TRAFFIC_TOKEN;
+            const badgesDir = process.env.BADGES_DIR;
+
             const res = await fetch(`https://api.github.com/repos/${repo}/traffic/clones`, {
               headers: {
                 Authorization: `Bearer ${token}`,
@@ -44,50 +69,71 @@ jobs:
               console.error(`GitHub Traffic API returned ${res.status}`);
               process.exit(1);
             }
+
             const data = await res.json();
             const entries = Array.isArray(data.clones) ? data.clones : [];
-            const statePath = path.join(".github", "badges", "clones-state.json");
-            const badgePath = path.join(".github", "badges", "clones.json");
+            const statePath = path.join(badgesDir, "clones-state.json");
+            const clonesBadgePath = path.join(badgesDir, "clones.json");
+            const uniquesBadgePath = path.join(badgesDir, "unique-cloners.json");
 
-            let state = { byDay: {} };
+            let state = { byDay: {}, uniquesByDay: {} };
             if (fs.existsSync(statePath)) {
               try { state = JSON.parse(fs.readFileSync(statePath, "utf8")); } catch {}
             }
             if (!state.byDay || typeof state.byDay !== "object") state.byDay = {};
+            if (!state.uniquesByDay || typeof state.uniquesByDay !== "object") state.uniquesByDay = {};
 
             for (const row of entries) {
               if (!row || typeof row.timestamp !== "string") continue;
               const day = row.timestamp.slice(0, 10);
               const count = Number(row.count || 0);
+              const uniques = Number(row.uniques || 0);
               if (Number.isFinite(count) && count >= 0) {
                 state.byDay[day] = Math.max(Number(state.byDay[day] || 0), count);
               }
+              if (Number.isFinite(uniques) && uniques >= 0) {
+                state.uniquesByDay[day] = Math.max(Number(state.uniquesByDay[day] || 0), uniques);
+              }
             }
 
-            const total = Object.values(state.byDay).reduce((sum, n) => sum + Number(n || 0), 0);
-            const fmt = total >= 1000 ? `${(total / 1000).toFixed(1)}k` : String(total);
+            const totalClones = sumValues(state.byDay);
+            const totalUniques = sumValues(state.uniquesByDay);
 
-            fs.mkdirSync(path.dirname(badgePath), { recursive: true });
+            fs.mkdirSync(badgesDir, { recursive: true });
             fs.writeFileSync(statePath, JSON.stringify(state, null, 2) + "\n");
-            fs.writeFileSync(badgePath, JSON.stringify({
+            fs.writeFileSync(clonesBadgePath, JSON.stringify({
               schemaVersion: 1,
               label: "installs (clones)",
-              message: fmt,
+              message: formatCount(totalClones),
               color: "blue"
             }, null, 2) + "\n");
-            console.log(`Updated clone total: ${total}`);
+            fs.writeFileSync(uniquesBadgePath, JSON.stringify({
+              schemaVersion: 1,
+              label: "unique cloners",
+              message: formatCount(totalUniques),
+              color: "teal"
+            }, null, 2) + "\n");
+
+            console.log(`Updated clone totals: total=${totalClones}, dailyUniquesSum=${totalUniques}`);
           }
+
           main().catch((err) => { console.error(err); process.exit(1); });
           EOF
 
-      - name: Commit updated badge
+      - name: Commit updated badges to badges branch
+        env:
+          BADGES_DIR: ${{ runner.temp }}/badges
         run: |
-          if [ -z "$(git status --porcelain .github/badges/)" ]; then
+          if [ ! -f "$BADGES_DIR/clones.json" ]; then
+            echo "No badge files generated; skipping commit."
+            exit 0
+          fi
+          if [ -z "$(git -C "$BADGES_DIR" status --porcelain)" ]; then
             echo "No clone counter change."
             exit 0
           fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add .github/badges/clones.json .github/badges/clones-state.json
-          git commit -m "Update clone counter badge"
-          git push
+          git -C "$BADGES_DIR" config user.name "github-actions[bot]"
+          git -C "$BADGES_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$BADGES_DIR" add clones.json unique-cloners.json clones-state.json
+          git -C "$BADGES_DIR" commit -m "Update clone counter badges"
+          git -C "$BADGES_DIR" push origin HEAD:refs/heads/badges

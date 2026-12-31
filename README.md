@@ -1,14 +1,17 @@
 # OmaKeyCastr
 
-On-screen keybinding, keystroke, and pointer overlay for **screen recordings, streams, tutorials, and live demos** on **Omarchy 4.5 / 4.6+** — with **Hyprland Bindings** text or **Symbols**, three visualizers (**Default**, **Svelte**, **Minimal**), and mouse/touch ripples.
+On-screen keybinding, keystroke, and pointer overlay for **screen recordings, streams, tutorials, and live demos** on **Omarchy 4.5 / 4.6+** — with **Hyprland Bindings** text or **Symbols**, three visualizers (**Default**, **Svelte**, **Minimal**), mouse/touch ripples, and **best-effort privacy guards** (shortcuts-only default, private unlinked FIFO, lock & `0 ms` unknown-focus pause, `sudo`/password-manager auto-pause, and browser `Command Only`).
 
-[![Version](https://img.shields.io/badge/version-1.4.0-blue)](https://github.com/quitefoundry/omakeycastr)
-[![GitHub stars](https://img.shields.io/github/stars/quitefoundry/omakeycastr?style=flat)](https://github.com/quitefoundry/omakeycastr/stargazers)
-[![Visitors](https://hits.sh/github.com/quitefoundry/omakeycastr.svg?label=views)](https://hits.sh/github.com/quitefoundry/omakeycastr/)
-[![Installs (clones)](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/quitefoundry/omakeycastr/main/.github/badges/clones.json)](https://github.com/quitefoundry/omakeycastr)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![Version](https://img.shields.io/badge/version-1.4.0-blue?style=flat)](https://github.com/quitefoundry/omakeycastr)
+[![GitHub stars](https://img.shields.io/github/stars/quitefoundry/omakeycastr?style=flat&logo=github&label=stars)](https://github.com/quitefoundry/omakeycastr/stargazers)
+[![GitHub forks](https://img.shields.io/github/forks/quitefoundry/omakeycastr?style=flat&logo=github&label=forks)](https://github.com/quitefoundry/omakeycastr/network/members)
+[![Views](https://hits.sh/github.com/quitefoundry/omakeycastr.svg?label=views)](https://hits.sh/github.com/quitefoundry/omakeycastr/)
+[![Installs (clones)](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/quitefoundry/omakeycastr/badges/clones.json)](https://github.com/quitefoundry/omakeycastr)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat)](LICENSE)
 
-> **About the `installs (clones)` counter:** GitHub does not expose clicks on its code-block **Copy** button to README badges. This badge counts cumulative `git clone` events (including `omarchy plugin add`) via [.github/workflows/clone-counter.yml](.github/workflows/clone-counter.yml) once a `TRAFFIC_TOKEN` secret (`Administration: Read`) is added.
+> **Zero `sudo` for shortcuts.** `Command Only` works immediately via standard install (`omarchy plugin add ... --enable`) with no `input` group changes or Hyprland config edits.
+>
+> **About the badges:** `stars` and `forks` update live from GitHub. `installs (clones)` tracks cumulative `git clone` events (including `omarchy plugin add`) on a separate `badges` branch via [.github/workflows/clone-counter.yml](.github/workflows/clone-counter.yml) so `main` stays pinned to verified releases (requires a read-only `TRAFFIC_TOKEN` secret with `Administration: Read`). GitHub does not expose Copy-button clicks to README badges.
 
 ![OmaKeyCastr preview](preview.png)
 

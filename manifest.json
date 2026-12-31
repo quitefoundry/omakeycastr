@@ -5,7 +5,7 @@
   "version": "1.4.0",
   "author": "quitefoundry",
   "license": "MIT",
-  "description": "On-screen keybinding, keystroke, and pointer overlay for screen recordings, streams, tutorials, and live demos — with Hyprland Bindings text or Symbols, Default / Svelte / Minimal visualizers, and mouse/touch ripples.",
+  "description": "On-screen keybinding, keystroke, and pointer overlay for screen recordings, streams, tutorials, and live demos — with Hyprland Bindings text or Symbols, Default / Svelte / Minimal visualizers, mouse/touch ripples, and best-effort privacy guards (shortcuts-only default, private FIFO, lock/unknown-focus/sudo/password-manager auto-pause, browser Command Only).",
   "kinds": [
     "bar-widget"
   ],
@@ -14,7 +14,7 @@
   },
   "barWidget": {
     "displayName": "OmaKeyCastr",
-    "description": "Keybinding, keystroke, and pointer overlay for screen recordings, streams, tutorials & live demos.",
+    "description": "Keybinding, keystroke & pointer overlay for screen recordings and streams, with best-effort privacy guards (private FIFO, auto-pause, browser Command Only).",
     "category": "Widgets",
     "allowMultiple": false,
     "defaultSection": "right",
